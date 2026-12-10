@@ -446,7 +446,7 @@ pub(super) async fn recognize_native_formulas(
     content: &[u8],
     markdown_layout_inputs: Option<(&[image::RgbImage], &[crate::layout::DetectionResult])>,
     mixed_formula_layout_inputs: &mut Option<(Vec<image::DynamicImage>, Vec<crate::layout::DetectionResult>)>,
-) {
+) -> crate::Result<()> {
     if let Some(layout) = config.layout.as_ref() {
         let mut side_channel = std::mem::take(&mut doc.formulas);
         let mixed_inputs = mixed_formula_layout_inputs.take();
@@ -456,9 +456,19 @@ pub(super) async fn recognize_native_formulas(
                 .as_ref()
                 .map(|(images, detections)| (images.as_slice(), detections.as_slice())),
         );
-        recognize_pdf_formula_page_inputs(Some(&mut *doc), &mut side_channel, &inputs, layout, content).await;
+        let recognized = recognize_pdf_formula_page_inputs(
+            Some(&mut *doc),
+            &mut side_channel,
+            &inputs,
+            layout,
+            content,
+            config.cancel_token.as_ref(),
+        )
+        .await;
         doc.formulas = side_channel;
+        recognized?;
     }
+    Ok(())
 }
 
 /// Returns whether region answers were injected, so the caller reconciles the prebuilt pages

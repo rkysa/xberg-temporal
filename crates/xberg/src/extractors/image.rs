@@ -1071,6 +1071,7 @@ async fn recognize_assembled_formula_regions(
     rgb: &image::RgbImage,
     detections: &[crate::layout::LayoutDetection],
     layout: &crate::core::config::LayoutDetectionConfig,
+    cancel_token: Option<&crate::cancellation::CancellationToken>,
 ) {
     if layout.formula_model.is_none() {
         return;
@@ -1082,7 +1083,7 @@ async fn recognize_assembled_formula_regions(
         let Some(crop) = crop_layout_region(rgb, detection) else {
             continue;
         };
-        match recognize_formula_crop_blocking(crop, layout.acceleration.clone()).await {
+        match recognize_formula_crop_blocking(crop, layout.acceleration.clone(), cancel_token.cloned()).await {
             Ok((Some(latex), recovery)) => {
                 doc.processing_warnings.extend(recovery);
                 let target = crate::types::BoundingBox {
@@ -1110,6 +1111,8 @@ async fn recognize_assembled_formula_regions(
                 }
             }
             Ok((None, recovery)) => doc.processing_warnings.extend(recovery),
+            // The extraction is being cancelled or timed out; the remaining crops would only burn CPU. ~keep
+            Err(crate::formula_recognition::FormulaError::Cancelled) => return,
             Err(error) => {
                 tracing::warn!(error = %error, "cached-path formula recognition failed; keeping OCR text");
                 doc.processing_warnings.push(formula_failure_warning(
@@ -1210,7 +1213,7 @@ async fn extract_layout_regions(
             && layout.formula_model.is_some()
             && let Some(crop) = crop_layout_region(rgb, detection)
         {
-            match recognize_formula_crop_blocking(crop, layout.acceleration.clone()).await {
+            match recognize_formula_crop_blocking(crop, layout.acceleration.clone(), cancel_token.cloned()).await {
                 Ok((Some(latex), recovery)) => {
                     processing_warnings.extend(recovery);
                     push_mapped_layout_text(&mut builder, &mut formulas, detection, &latex);
@@ -4257,7 +4260,8 @@ async fn finish_cached_layout_ocr(
     let mut structured = structured;
     #[cfg(feature = "formula-recognition")]
     if let Some(layout) = config.layout.as_ref() {
-        recognize_assembled_formula_regions(&mut structured, rgb, detections, layout).await;
+        recognize_assembled_formula_regions(&mut structured, rgb, detections, layout, config.cancel_token.as_ref())
+            .await;
     }
     #[cfg(not(feature = "formula-recognition"))]
     let _ = config;
@@ -9785,7 +9789,7 @@ mod tests {
             let mut formulas = Vec::new();
             push_mapped_layout_text(&mut builder, &mut formulas, &detection, "ocr text");
             let mut doc = build_region_ocr_document(builder, formulas, Vec::new());
-            recognize_assembled_formula_regions(&mut doc, &page(kind), &[detection], &layout(provider)).await;
+            recognize_assembled_formula_regions(&mut doc, &page(kind), &[detection], &layout(provider), None).await;
             doc
         }
 
