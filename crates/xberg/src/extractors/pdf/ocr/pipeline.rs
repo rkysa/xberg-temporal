@@ -5350,6 +5350,8 @@ impl MixedOcrContext<'_> {
                         &[],
                         &Default::default(),
                     );
+                    // The rebuild numbered its page and tables 1; they belong to this page. ~keep
+                    super::document::normalize_mixed_ocr_document_page(&mut new_page_doc, *page_number);
                     carry_page_ocr_payload_forward(existing, &mut new_page_doc);
                     #[cfg(all(
                         feature = "ocr",
