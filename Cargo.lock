@@ -1789,7 +1789,7 @@ dependencies = [
  "ipnet",
  "jiff",
  "libc",
- "liter-llm",
+ "liter-llm 2.9.0",
  "memchr",
  "notify",
  "opentelemetry",
@@ -4860,9 +4860,53 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "liter-llm"
-version = "2.8.1"
+version = "2.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2e082824f32a68b028558e98806501528878efe531e7097ee25e99d68024ad9"
+checksum = "01ce3244188c7b22d1a1294c42f0120de8a716870f61727bde118b3a46a97daf"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "dashmap",
+ "futures-core",
+ "futures-util",
+ "gcp_auth",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "httpdate",
+ "ipnet",
+ "memchr",
+ "opentelemetry",
+ "percent-encoding",
+ "pin-project-lite",
+ "rand 0.10.4",
+ "regex",
+ "reqwest",
+ "rust_decimal",
+ "rustls",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml 1.2.3+spec-1.1.0",
+ "tower",
+ "tracing",
+ "tracing-opentelemetry",
+ "url",
+ "web-time",
+]
+
+[[package]]
+name = "liter-llm"
+version = "3.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adf6bb768668937240576a3f103cd68f335d2c71c03e9934b09929bb10e55a28"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -4902,7 +4946,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "toml 1.2.3+spec-1.1.0",
  "tower",
  "tracing",
  "tracing-opentelemetry",
@@ -11529,7 +11572,7 @@ dependencies = [
  "jpeg-encoder",
  "jsonschema",
  "libc",
- "liter-llm",
+ "liter-llm 3.0.6",
  "lofty",
  "log",
  "lopdf 0.45.0",
