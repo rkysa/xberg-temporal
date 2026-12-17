@@ -39,6 +39,49 @@ cargo clippy -p xberg-temporal --all-targets
 cargo clean
 ```
 
+## Branching & Upstream Sync Workflow
+
+This repository uses a two-branch trunk model so we can stay cleanly aligned with upstream [xberg-io/xberg](https://github.com/xberg-io/xberg) without mixing Temporal code into upstream history:
+
+- **`main` (read-only upstream mirror):** Tracks `upstream/main` strictly fast-forward. **Never** commit Temporal changes to `main` or open PRs targeting `main`.
+- **`temporal` (primary production trunk):** The default development and release branch for Xberg Temporal. All PRs target **`temporal`**.
+- **Working branches (`feat/*`, `fix/*`, `chore/*`, `docs/*`, `sync/*`):** Always branch from `temporal` and open a Pull Request back into `temporal`.
+
+### Day-to-Day Feature / Fix Workflow
+```bash
+git checkout temporal
+git pull origin temporal
+git checkout -b feat/my-feature
+# ... make changes, run tests ...
+git push -u origin feat/my-feature
+# Open PR targeting `temporal` (NOT `main`)
+```
+
+### Pulling & Selectively Syncing Upstream Xberg Updates
+Do **not** run `git merge main` into `temporal` (polyglot bindings were stripped from `temporal`, so full merges create unnecessary delete/modify conflicts). Instead, fast-forward `main` and **precision cherry-pick** only the relevant Rust core/extractor/OCR commits:
+
+```bash
+# 1. Fast-forward `main` from upstream (once: git remote add upstream https://github.com/xberg-io/xberg.git)
+git fetch upstream
+git checkout main
+git merge --ff-only upstream/main
+git push origin main
+
+# 2. Review new upstream Rust core commits since the last audited commit
+git log --oneline <last-audited-sha>..main -- \
+  crates/xberg crates/xberg-native-pdf crates/xberg-paddle-ocr crates/xberg-candle-ocr crates/xberg-tesseract
+
+# 3. Cherry-pick selected commits onto a sync branch off `temporal`
+git checkout temporal
+git pull origin temporal
+git checkout -b sync/upstream-YYYY-MM-DD
+git cherry-pick -x <commit-sha-1> <commit-sha-2>
+
+# 4. Verify tests, push, and open a PR targeting `temporal`
+CARGO_PROFILE_DEV_DEBUG=0 cargo test -p xberg-temporal --lib
+git push -u origin sync/upstream-YYYY-MM-DD
+```
+
 ## Coding Standards
 
 - `#![deny(unsafe_code)]` is enforced workspace-wide.
