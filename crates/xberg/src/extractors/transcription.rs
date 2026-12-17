@@ -7,10 +7,10 @@
 //! `crate::transcription`. This module is the thin "plugin" adapter that
 //! the registry expects.
 
-use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
 
 use crate::core::config::ExtractionConfig;
+use crate::engine_cache::{DEFAULT_RESIDENT_ENGINES, EngineCache};
 use crate::plugins::{InternalDocumentExtractor, Plugin};
 use crate::transcription::decode::{PcmAudio, decode_audio_to_pcm};
 use crate::transcription::engine::{TranscriptionWindowWarning, WhisperEngine};
@@ -82,7 +82,8 @@ fn push_transcription_warnings(doc: &mut InternalDocument, warnings: &[Transcrip
 /// Process-wide cache of loaded `WhisperEngine` instances, keyed by the
 /// canonical model paths (encoder|tokenizer). Mirrors the pattern in
 /// `crate::reranking::get_or_init_engine`.
-static ENGINES: LazyLock<Mutex<HashMap<String, Arc<WhisperEngine>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static ENGINES: LazyLock<EngineCache<String, WhisperEngine>> =
+    LazyLock::new(|| EngineCache::bounded(DEFAULT_RESIDENT_ENGINES));
 
 /// Semaphore that limits the number of concurrent Whisper inference calls.
 ///
@@ -103,17 +104,9 @@ fn engine_cache_key(paths: &WhisperModelPaths) -> String {
 /// the first call for each distinct model.
 fn get_or_build_engine(paths: &WhisperModelPaths) -> Result<Arc<WhisperEngine>> {
     let key = engine_cache_key(paths);
-    let mut map = ENGINES
-        .lock()
-        .map_err(|e| XbergError::transcription(format!("engine cache poisoned: {e}")))?;
-    if let Some(engine) = map.get(&key) {
-        return Ok(Arc::clone(engine));
-    }
-    let engine = WhisperEngine::load(paths)
-        .map_err(|e| XbergError::transcription(format!("whisper engine load failed: {e}")))?;
-    let arc = Arc::new(engine);
-    map.insert(key, Arc::clone(&arc));
-    Ok(arc)
+    ENGINES.get_or_try_init(key, || {
+        WhisperEngine::load(paths).map_err(|e| XbergError::transcription(format!("whisper engine load failed: {e}")))
+    })
 }
 
 /// Run `future` under a wall-clock deadline, bounding total async work.
@@ -184,6 +177,7 @@ async fn run_transcription_pipeline(
     content: &[u8],
     mime_type: &str,
     tcfg: &crate::core::config::transcription::TranscriptionConfig,
+    cancel: Option<crate::cancellation::CancellationToken>,
 ) -> Result<InternalDocument> {
     let bytes_owned = content.to_vec();
     let max_bytes_for_decode = tcfg.max_bytes;
@@ -223,9 +217,12 @@ async fn run_transcription_pipeline(
     let engine_for_task = Arc::clone(&engine);
 
     let (segments, warnings) = transcribe_holding_permit(TRANSCRIPTION_SEMAPHORE.clone(), move || {
-        engine_for_task.transcribe_segments_with_warnings(&pcm_clone, lang_clone.as_deref(), timestamps)
+        engine_for_task.transcribe_segments_with_warnings(&pcm_clone, lang_clone.as_deref(), timestamps, || {
+            crate::cancellation::check_stopped(cancel.as_ref()).is_err()
+        })
     })
-    .await?;
+    .await?
+    .ok_or(XbergError::Cancelled)?;
 
     let mut doc = build_audio_document(tags, &pcm, mime_type);
     push_transcription_warnings(&mut doc, &warnings);
@@ -286,7 +283,11 @@ impl InternalDocumentExtractor for TranscriptionExtractor {
             )));
         }
 
-        apply_timeout(tcfg.timeout_ms, run_transcription_pipeline(content, mime_type, tcfg)).await
+        apply_timeout(
+            tcfg.timeout_ms,
+            run_transcription_pipeline(content, mime_type, tcfg, config.cancel_token.clone()),
+        )
+        .await
     }
 
     fn supported_mime_types(&self) -> &[&str] {
@@ -359,8 +360,9 @@ impl TranscriptionExtractor {
         let engine = get_or_build_engine(&paths)?;
 
         let (segments, warnings) = engine
-            .transcribe_segments_with_warnings(&pcm, tcfg.language.as_deref(), tcfg.timestamps)
-            .map_err(|e| XbergError::transcription(format!("whisper inference failed: {e}")))?;
+            .transcribe_segments_with_warnings(&pcm, tcfg.language.as_deref(), tcfg.timestamps, || false)
+            .map_err(|e| XbergError::transcription(format!("whisper inference failed: {e}")))?
+            .ok_or(XbergError::Cancelled)?;
 
         let mut doc = build_audio_document(tags, &pcm, mime_type);
         push_transcription_warnings(&mut doc, &warnings);
@@ -490,6 +492,16 @@ mod permit_tests {
         assert!(err.to_string().contains("whisper inference failed"), "{err}");
         assert!(err.to_string().contains("decoder rejected the clip"), "{err}");
     }
+}
+
+/// Bound the resident engines of this module's cache, or lift the bound with `None`.
+pub(crate) fn set_resident_limit(max_resident: Option<std::num::NonZeroUsize>) {
+    ENGINES.set_limit(max_resident);
+}
+
+#[cfg(test)]
+pub(crate) fn resident_limit() -> std::num::NonZeroUsize {
+    ENGINES.limit()
 }
 
 #[cfg(test)]

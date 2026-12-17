@@ -267,6 +267,20 @@ pub(crate) fn check_cancelled(token: Option<&CancellationToken>) -> crate::Resul
     Ok(())
 }
 
+/// Fails with [`crate::XbergError::Cancelled`] once the token is cancelled or the extraction time
+/// limit is reached. For loops with no partial result to return: the timeout wrapper discards
+/// what such a loop would still produce.
+#[cfg_attr(
+    not(any(feature = "pdf", feature = "formula-recognition", feature = "transcription")),
+    allow(dead_code)
+)]
+pub(crate) fn check_stopped(token: Option<&CancellationToken>) -> crate::Result<()> {
+    if token.is_some_and(|token| token.is_cancelled() || token.time_limit_reached()) {
+        return Err(crate::XbergError::Cancelled);
+    }
+    Ok(())
+}
+
 impl Serialize for CancellationToken {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where

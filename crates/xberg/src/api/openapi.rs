@@ -31,6 +31,7 @@ use utoipa::OpenApi;
     ),
     paths(
         crate::api::handlers::health_handler,
+        crate::api::readiness::ready_handler,
         crate::api::handlers::info_handler,
         crate::api::handlers::extract_handler,
         crate::api::handlers::extract_async_handler,
@@ -49,6 +50,7 @@ use utoipa::OpenApi;
     components(
         schemas(
             crate::api::types::HealthResponse,
+            crate::api::readiness::ReadyResponse,
             crate::api::types::PluginStatus,
             crate::api::types::InfoResponse,
             crate::api::types::ErrorResponse,
@@ -507,6 +509,26 @@ mod tests {
                 vec!["#/components/schemas/ErrorResponse"],
                 "{path} {method}'s 415 response must reference exactly ErrorResponse"
             );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "api")]
+    fn should_declare_422_499_501_504_on_the_openweb_extraction_operations() {
+        let document: serde_json::Value =
+            serde_json::from_str(&openapi_json()).expect("OpenAPI document must be valid JSON");
+
+        for (path, method) in [("/process", "put"), ("/v1/convert/file", "post")] {
+            let responses = &document["paths"][path][method]["responses"];
+            for status in ["422", "499", "501", "504"] {
+                let mut refs = Vec::new();
+                collect_refs(&responses[status], &mut refs);
+                assert_eq!(
+                    refs,
+                    vec!["#/components/schemas/ErrorResponse"],
+                    "{method} {path} must declare {status} with an ErrorResponse body"
+                );
+            }
         }
     }
 

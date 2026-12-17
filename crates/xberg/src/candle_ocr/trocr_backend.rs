@@ -13,7 +13,7 @@ use crate::candle_ocr::config::{
     CandleTrocrVariant, TrocrBackendOptions, parse_backend_options, validate_optional_non_empty,
 };
 use crate::core::config::OcrConfig;
-use crate::engine_cache::EngineCache;
+use crate::engine_cache::{DEFAULT_RESIDENT_ENGINES, EngineCache};
 use crate::extraction::image_decode::{ImageDecodeBudget, PreparedCandleImageDecode};
 use crate::extractors::security::SecurityLimits;
 use crate::plugins::{OcrBackend, OcrBackendType, Plugin};
@@ -100,7 +100,8 @@ fn admit_trocr_preprocessing(decode: &PreparedCandleImageDecode<'_>, limits: &Se
 /// `TrocrEngine` initialisation downloads and parses safetensors weights from HF Hub
 /// and is expensive (~400 MB per variant). The cache ensures each
 /// `(variant, device, cache_dir, revision)` combination is loaded at most once per process.
-static ENGINE_POOL: LazyLock<EngineCache<EngineKey, TrocrEngine>> = LazyLock::new(EngineCache::unbounded);
+static ENGINE_POOL: LazyLock<EngineCache<EngineKey, TrocrEngine>> =
+    LazyLock::new(|| EngineCache::bounded(DEFAULT_RESIDENT_ENGINES));
 
 /// Return a cached engine for `(variant, preference)`, initialising one on first use.
 ///
@@ -281,7 +282,7 @@ impl OcrBackend for TrocrBackend {
         };
         #[cfg(test)]
         let stop_before_model = self.stop_before_model;
-        let (content, image_bytes) = tokio::task::spawn_blocking(move || {
+        let (content, image_bytes) = tokio::task::spawn_blocking(super::inherit_ocr_context(move || {
             let decode = PreparedCandleImageDecode::new(&image_bytes, &limits, false).map_err(decode_error)?;
             admit_trocr_preprocessing(&decode, &limits)?;
             let img = decode.decode().map_err(decode_error)?;
@@ -295,14 +296,15 @@ impl OcrBackend for TrocrBackend {
             let engine = get_or_init_engine(variant, options.device, cache_dir, revision)?;
 
             let output = engine
-                .process_decoded_image_with_budget(&img, u64::try_from(limits.max_content_size).unwrap_or(u64::MAX))
-                .map_err(|e| crate::XbergError::Ocr {
-                    message: format!("TrOCR inference failed: {e}"),
-                    source: Some(Box::new(e)),
-                })?;
+                .process_decoded_image_with_budget(
+                    &img,
+                    u64::try_from(limits.max_content_size).unwrap_or(u64::MAX),
+                    &super::ocr_stop_requested,
+                )
+                .map_err(|e| super::engine_error("TrOCR inference failed", e))?;
 
             Ok::<_, crate::XbergError>((output.content, image_bytes))
-        })
+        }))
         .await
         .map_err(|e| crate::XbergError::Ocr {
             message: format!("TrOCR task execution failed: {}", e),
@@ -348,6 +350,16 @@ impl OcrBackend for TrocrBackend {
 
     // Rotation handling has not been measured for this backend; it stays on the trait's
     // `RequiresUpright` default.
+}
+
+/// Bound the resident engines of this module's cache, or lift the bound with `None`.
+pub(crate) fn set_resident_limit(max_resident: Option<std::num::NonZeroUsize>) {
+    ENGINE_POOL.set_limit(max_resident);
+}
+
+#[cfg(test)]
+pub(crate) fn resident_limit() -> std::num::NonZeroUsize {
+    ENGINE_POOL.limit()
 }
 
 #[cfg(test)]

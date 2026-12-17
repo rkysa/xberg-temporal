@@ -1819,8 +1819,16 @@ async fn run_ocr_with_layout_pages(
             if let (Some((images, detections)), Some(layout)) =
                 (prepared_layout_inputs.as_ref(), config.layout.as_ref())
             {
-                recognize_pdf_formula_regions(document.as_mut(), &mut formulas, images, detections, layout, content)
-                    .await;
+                recognize_pdf_formula_regions(
+                    document.as_mut(),
+                    &mut formulas,
+                    images,
+                    detections,
+                    layout,
+                    content,
+                    config.cancel_token.as_ref(),
+                )
+                .await?;
             }
             return Ok((
                 text,
@@ -1888,8 +1896,9 @@ async fn run_ocr_with_layout_pages(
                 detections,
                 layout,
                 content,
+                config.cancel_token.as_ref(),
             )
-            .await;
+            .await?;
         }
         return Ok((
             text,
@@ -1975,7 +1984,16 @@ async fn run_ocr_with_layout_pages(
     let (mut ocr_doc, mut formulas) = (ocr_doc, formulas);
     #[cfg(feature = "formula-recognition")]
     if let (Some((images, detections)), Some(layout)) = (prepared_layout_inputs.as_ref(), config.layout.as_ref()) {
-        recognize_pdf_formula_regions(ocr_doc.as_mut(), &mut formulas, images, detections, layout, content).await;
+        recognize_pdf_formula_regions(
+            ocr_doc.as_mut(),
+            &mut formulas,
+            images,
+            detections,
+            layout,
+            content,
+            config.cancel_token.as_ref(),
+        )
+        .await?;
     }
     Ok((
         text,
@@ -2294,7 +2312,8 @@ async fn recognize_pdf_formula_regions(
     detections: &[crate::layout::DetectionResult],
     layout: &crate::core::config::LayoutDetectionConfig,
     content: &[u8],
-) {
+    cancel_token: Option<&crate::cancellation::CancellationToken>,
+) -> Result<()> {
     let pages = images
         .iter()
         .zip(detections)
@@ -2309,7 +2328,7 @@ async fn recognize_pdf_formula_regions(
         page_count: images.len(),
         pages,
     };
-    recognize_pdf_formula_page_inputs(ocr_doc, formulas, &inputs, layout, content).await;
+    recognize_pdf_formula_page_inputs(ocr_doc, formulas, &inputs, layout, content, cancel_token).await
 }
 
 #[cfg(all(feature = "formula-recognition", feature = "layout-detection"))]
@@ -2319,9 +2338,10 @@ async fn recognize_pdf_formula_page_inputs(
     inputs: &FormulaPageInputs<'_>,
     layout: &crate::core::config::LayoutDetectionConfig,
     content: &[u8],
-) {
+    cancel_token: Option<&crate::cancellation::CancellationToken>,
+) -> Result<()> {
     if layout.formula_model.is_none() {
-        return;
+        return Ok(());
     }
     let page_count = inputs.page_count;
     let mut element_slots: Vec<Vec<(Option<crate::types::BoundingBox>, &mut String)>> =
@@ -2431,7 +2451,14 @@ async fn recognize_pdf_formula_page_inputs(
                     continue;
                 };
                 let crop = image::imageops::crop_imm(rgb, x, y, w, h).to_image();
-                match crate::formula_recognition::recognize_crop_blocking(crop, layout.acceleration.clone()).await {
+                crate::cancellation::check_stopped(cancel_token)?;
+                match crate::formula_recognition::recognize_crop_blocking(
+                    crop,
+                    layout.acceleration.clone(),
+                    cancel_token.cloned(),
+                )
+                .await
+                {
                     Ok(Some(latex)) => {
                         let formula_slot = formula_assign[region_idx].and_then(|i| formula_slots.get_mut(i));
                         let element_slot = element_assign[region_idx].and_then(|i| elements.get_mut(i));
@@ -2476,6 +2503,9 @@ async fn recognize_pdf_formula_page_inputs(
                         }
                     }
                     Ok(None) => {}
+                    Err(crate::formula_recognition::FormulaError::Cancelled) => {
+                        return Err(crate::XbergError::Cancelled);
+                    }
                     Err(_) => {
                         tracing::warn!(
                             error = "formula_recognition",
@@ -2500,6 +2530,7 @@ async fn recognize_pdf_formula_page_inputs(
     if let Some(doc) = ocr_doc {
         insert_missing_formula_elements(doc, missing_elements);
     }
+    Ok(())
 }
 
 #[cfg(all(feature = "formula-recognition", feature = "layout-detection"))]
@@ -2724,7 +2755,9 @@ pub(crate) async fn recognize_formula_regions_for_test(
     detections: &[crate::layout::DetectionResult],
     layout: &crate::core::config::LayoutDetectionConfig,
 ) {
-    recognize_pdf_formula_regions(Some(doc), formulas, images, detections, layout, &[]).await;
+    recognize_pdf_formula_regions(Some(doc), formulas, images, detections, layout, &[], None)
+        .await
+        .expect("formula recognition is not cancelled");
 }
 
 /// Whether the caller actually asked for the recovered diagram, i.e. the
@@ -3867,7 +3900,7 @@ impl PdfExtractor {
                 .zip(markdown_layout_detections.as_deref()),
             &mut routing.mixed_formula_layout_inputs,
         )
-        .await;
+        .await?;
 
         #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
         if !routing.llm_usage.is_empty() {

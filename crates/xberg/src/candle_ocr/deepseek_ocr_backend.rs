@@ -18,7 +18,7 @@ use crate::candle_ocr::config::{
     CandleDeepseekOcrDtype, DeepseekOcrBackendOptions, parse_backend_options, validate_optional_non_empty,
 };
 use crate::core::config::OcrConfig;
-use crate::engine_cache::EngineCache;
+use crate::engine_cache::{DEFAULT_RESIDENT_ENGINES, EngineCache};
 use crate::extraction::image_decode::{ImageDecodeBudget, PreparedCandleImageDecode};
 use crate::plugins::{OcrBackend, OcrBackendType, Plugin};
 use crate::types::ExtractedDocument;
@@ -56,8 +56,8 @@ fn requested_dtype(value: Option<CandleDeepseekOcrDtype>) -> Option<DType> {
 /// request. Keying on the raw request instead (an earlier version of this fix did that) made
 /// the key finer: a caller who leaves `dtype` unset and a caller who asks for the device's own
 /// default dtype explicitly (e.g. `"bf16"` on CUDA) stopped sharing one engine and each paid
-/// for a full cold start, a second multi-GB model resident for the life of the process since
-/// the pool never evicts. Resolving `dtype` before the key is built (see [`resolve_device_once`]
+/// for a full cold start, a second multi-GB model resident beside the first, filling
+/// the pool's few slots. Resolving `dtype` before the key is built (see [`resolve_device_once`]
 /// below) avoids that split without touching this key at all.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct EnginePoolKey {
@@ -82,7 +82,7 @@ impl EnginePoolKey {
 type PooledEngine = Arc<parking_lot::Mutex<DeepseekOCREngine>>;
 
 static ENGINE_POOL: LazyLock<EngineCache<EnginePoolKey, parking_lot::Mutex<DeepseekOCREngine>>> =
-    LazyLock::new(EngineCache::unbounded);
+    LazyLock::new(|| EngineCache::bounded(DEFAULT_RESIDENT_ENGINES));
 
 /// Resolved devices keyed by the preference that produced them.
 ///
@@ -324,7 +324,7 @@ impl DeepseekOcrBackend {
                 source: Some(Box::new(error)),
             },
         };
-        let (content, image_bytes) = tokio::task::spawn_blocking(move || {
+        let (content, image_bytes) = tokio::task::spawn_blocking(super::inherit_ocr_context(move || {
             let decode = PreparedCandleImageDecode::new(&image_bytes, &limits, false).map_err(decode_error)?;
             decode.validate_preprocessing_peak(&limits, DeepseekOCREngine::crop_resize_working_bytes)?;
             let model_path = match options.model_path {
@@ -351,13 +351,11 @@ impl DeepseekOcrBackend {
                     &img,
                     None,
                     u64::try_from(limits.max_content_size).unwrap_or(u64::MAX),
+                    &super::ocr_stop_requested,
                 )
-                .map_err(|e| crate::XbergError::Ocr {
-                    message: format!("DeepSeek-OCR inference failed: {e}"),
-                    source: Some(Box::new(e)),
-                })?;
+                .map_err(|e| super::engine_error("DeepSeek-OCR inference failed", e))?;
             Ok::<_, crate::XbergError>((output, image_bytes))
-        })
+        }))
         .await
         .map_err(|e| crate::XbergError::Ocr {
             message: format!("DeepSeek-OCR task execution failed: {e}"),
@@ -442,6 +440,16 @@ impl OcrBackend for DeepseekOcrBackend {
 
     // Rotation handling has not been measured for this backend; it stays on the trait's
     // `RequiresUpright` default.
+}
+
+/// Bound the resident engines of this module's cache, or lift the bound with `None`.
+pub(crate) fn set_resident_limit(max_resident: Option<std::num::NonZeroUsize>) {
+    ENGINE_POOL.set_limit(max_resident);
+}
+
+#[cfg(test)]
+pub(crate) fn resident_limit() -> std::num::NonZeroUsize {
+    ENGINE_POOL.limit()
 }
 
 #[cfg(test)]

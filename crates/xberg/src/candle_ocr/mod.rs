@@ -36,6 +36,60 @@ async fn read_image_file(
     Ok(bytes)
 }
 
+#[cfg(any(
+    feature = "candle-trocr",
+    feature = "candle-paddleocr-vl",
+    all(
+        not(target_arch = "wasm32"),
+        any(feature = "candle-deepseek-ocr", feature = "candle-glm-ocr")
+    )
+))]
+mod cancellation {
+    /// Carries the request's OCR cancellation context onto the blocking thread, so a decode loop
+    /// can observe a cancelled or timed-out extraction. Without the `ocr` feature nothing sets one.
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    pub(crate) fn inherit_ocr_context<T>(operation: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        crate::core::extractor::cacheability::blocking(operation)
+    }
+
+    #[cfg(not(all(feature = "ocr", not(target_arch = "wasm32"))))]
+    pub(crate) fn inherit_ocr_context<T>(operation: impl FnOnce() -> T) -> impl FnOnce() -> T {
+        operation
+    }
+
+    #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
+    pub(crate) fn ocr_stop_requested() -> bool {
+        crate::core::extractor::cacheability::ocr_stop_requested()
+    }
+
+    #[cfg(not(all(feature = "ocr", not(target_arch = "wasm32"))))]
+    pub(crate) fn ocr_stop_requested() -> bool {
+        false
+    }
+
+    /// Maps an engine failure to the extraction error: a stopped decode is
+    /// [`crate::XbergError::Cancelled`], anything else an OCR error labelled with `context`.
+    pub(crate) fn engine_error(context: &str, error: xberg_candle_ocr::CandleOcrError) -> crate::XbergError {
+        match error {
+            xberg_candle_ocr::CandleOcrError::Cancelled => crate::XbergError::Cancelled,
+            error => crate::XbergError::Ocr {
+                message: format!("{context}: {error}"),
+                source: Some(Box::new(error)),
+            },
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "candle-trocr",
+    feature = "candle-paddleocr-vl",
+    all(
+        not(target_arch = "wasm32"),
+        any(feature = "candle-deepseek-ocr", feature = "candle-glm-ocr")
+    )
+))]
+pub(crate) use cancellation::{engine_error, inherit_ocr_context, ocr_stop_requested};
+
 mod config;
 
 // Shared `ExtractedDocument` construction (metadata, tables, detected_languages)
@@ -80,6 +134,26 @@ pub use config::{
     DeepseekOcrBackendOptions, GlmOcrBackendOptions, GlmOcrLayoutMode, GlmOcrTaskKind, PaddleOcrVlBackendOptions,
     PaddleOcrVlTaskKind, TrocrBackendOptions,
 };
+
+/// Bound the resident engines of every Candle OCR pool, or lift the bound with `None`.
+#[cfg(any(
+    feature = "candle-trocr",
+    feature = "candle-paddleocr-vl",
+    all(
+        not(target_arch = "wasm32"),
+        any(feature = "candle-glm-ocr", feature = "candle-deepseek-ocr")
+    )
+))]
+pub(crate) fn set_engine_cache_limit(max_resident: Option<std::num::NonZeroUsize>) {
+    #[cfg(feature = "candle-trocr")]
+    trocr_backend::set_resident_limit(max_resident);
+    #[cfg(feature = "candle-paddleocr-vl")]
+    paddleocr_vl_backend::set_resident_limit(max_resident);
+    #[cfg(all(feature = "candle-glm-ocr", not(target_arch = "wasm32")))]
+    glm_ocr_backend::set_resident_limit(max_resident);
+    #[cfg(all(feature = "candle-deepseek-ocr", not(target_arch = "wasm32")))]
+    deepseek_ocr_backend::set_resident_limit(max_resident);
+}
 
 #[cfg(feature = "candle-trocr")]
 pub use trocr_backend::TrocrBackend;
@@ -195,5 +269,36 @@ fn device_preference_from_acceleration(accel: &AccelerationConfig) -> DevicePref
         ExecutionProviderType::Cpu => DevicePreference::Cpu,
         ExecutionProviderType::Cuda | ExecutionProviderType::TensorRt => DevicePreference::Cuda,
         ExecutionProviderType::CoreMl => DevicePreference::Metal,
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "candle-trocr",
+        feature = "candle-paddleocr-vl",
+        all(
+            not(target_arch = "wasm32"),
+            any(feature = "candle-deepseek-ocr", feature = "candle-glm-ocr")
+        )
+    )
+))]
+mod cancellation_tests {
+    use xberg_candle_ocr::CandleOcrError;
+
+    #[test]
+    fn a_stopped_decode_surfaces_as_the_cancellation_error() {
+        assert!(matches!(
+            super::engine_error("TrOCR inference failed", CandleOcrError::Cancelled),
+            crate::XbergError::Cancelled
+        ));
+    }
+
+    #[test]
+    fn other_engine_failures_keep_their_context() {
+        let error = super::engine_error("TrOCR inference failed", CandleOcrError::InferenceFailed("boom".into()));
+        assert!(
+            matches!(&error, crate::XbergError::Ocr { message, .. } if message == "TrOCR inference failed: inference failed: boom")
+        );
     }
 }
