@@ -515,3 +515,331 @@ fn test_extract_images_with_data_reads_tagged_pdf_alt_text() {
         page_one_images[0].description
     );
 }
+
+/// A one-page PDF painting a 16 x 8 `/Separation /Black` image over DeviceCMYK, as a black-only
+/// scan is stored: samples 0 (no ink) on the left half and 255 (full ink) on the right, raw or
+/// DCT-coded.
+pub(super) fn separation_black_pdf(dct: bool) -> Vec<u8> {
+    single_image_pdf("[/Separation /Black /DeviceCMYK 6 0 R]", dct)
+}
+
+/// [`separation_black_pdf`] with the image in `color_space`.
+pub(super) fn single_image_pdf(color_space: &str, dct: bool) -> Vec<u8> {
+    let mut samples = Vec::new();
+    for _ in 0..8 {
+        samples.extend(std::iter::repeat_n(0u8, 8));
+        samples.extend(std::iter::repeat_n(255u8, 8));
+    }
+    let (filter, data) = if dct {
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 100)
+            .encode(&samples, 16, 8, jpeg_encoder::ColorType::Luma)
+            .expect("encode JPEG");
+        (" /Filter /DCTDecode", jpeg)
+    } else {
+        ("", samples)
+    };
+    let function =
+        b"<< /FunctionType 0 /Domain [0 1] /Range [0 1 0 1 0 1 0 1] /Size [2] /BitsPerSample 8 /Length 8 >>\n\
+          stream\n\x00\x00\x00\x00\x00\x00\x00\xff\nendstream";
+    image_pdf(color_space, filter, &data, function)
+}
+
+/// A one-page PDF painting a 16 x 8 image of `data` in `color_space`, with `function` as object 6.
+fn image_pdf(color_space: &str, filter: &str, data: &[u8], function: &[u8]) -> Vec<u8> {
+    let content = b"q 16 0 0 8 0 0 cm /Im0 Do Q";
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 16 8] /Contents 4 0 R \
+           /Resources << /XObject << /Im0 5 0 R >> >> >>"
+            .to_vec(),
+    ];
+    let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
+    stream.extend_from_slice(content);
+    stream.extend_from_slice(b"\nendstream");
+    objects.push(stream);
+    let mut image = format!(
+        "<< /Type /XObject /Subtype /Image /Width 16 /Height 8 /BitsPerComponent 8 \
+         /ColorSpace {color_space}{filter} /Length {} >>\nstream\n",
+        data.len()
+    )
+    .into_bytes();
+    image.extend_from_slice(data);
+    image.extend_from_slice(b"\nendstream");
+    objects.push(image);
+    objects.push(function.to_vec());
+
+    let mut bytes = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        bytes.extend_from_slice(object);
+        bytes.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for offset in offsets {
+        bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    bytes
+}
+
+/// The luma at the left and right edges of an encoded image's first row.
+pub(super) fn edge_luma(encoded: &[u8]) -> (u8, u8) {
+    let gray = image::load_from_memory(encoded).expect("decode image").to_luma8();
+    (gray.get_pixel(0, 0)[0], gray.get_pixel(gray.width() - 1, 0)[0])
+}
+
+/// #3972: a Separation image's samples are tints, so an extracted image must show tint 0 as
+/// paper, not hand the tints on as gray or as the stored JPEG.
+#[test]
+fn separation_black_images_extract_with_tint_zero_as_paper() {
+    for dct in [false, true] {
+        let mut doc = crate::pdf::native::NativeDocument::open_bytes(&separation_black_pdf(dct)).expect("open PDF");
+        let (images, warnings) =
+            extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
+                .expect("extraction must not error");
+        assert!(warnings.is_empty(), "dct={dct}: {warnings:?}");
+        assert_eq!(images.len(), 1, "dct={dct}");
+        assert_eq!(images[0].format, "png", "dct={dct}");
+        let (left, right) = edge_luma(&images[0].data);
+        assert!(left >= 240, "dct={dct}: tint 0 is no ink, got {left}");
+        assert!(right <= 64, "dct={dct}: tint 1 is full ink, got {right}");
+    }
+}
+
+/// #3975: a DeviceN image's samples are tints and an Indexed image over a Separation holds tints in
+/// its palette, so each extracts through its tint transform with tint 0 as paper.
+#[test]
+fn devicen_and_indexed_separation_images_extract_with_tint_zero_as_paper() {
+    let identity_palette: String = (0..=255u8).map(|tint| format!("{tint:02X}")).collect();
+    let indexed = format!("[/Indexed [/Separation /Black /DeviceCMYK 6 0 R] 255 <{identity_palette}>]");
+    for (color_space, dct) in [
+        ("[/DeviceN [/Black] /DeviceCMYK 6 0 R]", false),
+        ("[/DeviceN [/Black] /DeviceCMYK 6 0 R]", true),
+        (indexed.as_str(), false),
+    ] {
+        let mut doc =
+            crate::pdf::native::NativeDocument::open_bytes(&single_image_pdf(color_space, dct)).expect("open PDF");
+        let (images, warnings) =
+            extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
+                .expect("extraction must not error");
+        assert!(warnings.is_empty(), "{color_space} dct={dct}: {warnings:?}");
+        assert_eq!(images.len(), 1, "{color_space} dct={dct}");
+        assert_eq!(images[0].format, "png", "{color_space} dct={dct}");
+        let (left, right) = edge_luma(&images[0].data);
+        assert!(left >= 240, "{color_space} dct={dct}: tint 0 is no ink, got {left}");
+        assert!(right <= 64, "{color_space} dct={dct}: tint 1 is full ink, got {right}");
+    }
+}
+
+/// #3975: the process inks over DeviceCMYK through an identity transform paint as DeviceCMYK
+/// already does, so their JPEG still passes through unchanged rather than being re-encoded.
+#[test]
+fn an_identity_process_ink_devicen_jpeg_passes_through() {
+    let mut jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut jpeg, 100)
+        .encode(&[0u8, 255, 255, 0].repeat(16 * 8), 16, 8, jpeg_encoder::ColorType::Cmyk)
+        .expect("encode JPEG");
+    let program = "{ }";
+    let function = format!(
+        "<< /FunctionType 4 /Domain [0 1 0 1 0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{program}\nendstream",
+        program.len()
+    );
+    let pdf = image_pdf(
+        "[/DeviceN [/Cyan /Magenta /Yellow /Black] /DeviceCMYK 6 0 R]",
+        " /Filter /DCTDecode",
+        &jpeg,
+        function.as_bytes(),
+    );
+    let mut doc = crate::pdf::native::NativeDocument::open_bytes(&pdf).expect("open PDF");
+    let (images, warnings) = extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
+        .expect("extraction must not error");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].format, "jpeg");
+    assert_eq!(images[0].data.as_ref(), jpeg.as_slice());
+}
+
+/// A one-page PDF painting `/Im0` once. Object 5 is `/Im0`; the rest of `images` follow from 6.
+fn painted_images_pdf(images: &[(&str, &[u8])]) -> Vec<u8> {
+    let content = b"q 100 0 0 100 0 0 cm /Im0 Do Q";
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+    ];
+    for (dict, data) in std::iter::once(&("", &content[..])).chain(images) {
+        let mut object = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        object.extend_from_slice(data);
+        object.extend_from_slice(b"\nendstream");
+        objects.push(object);
+    }
+
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+    for offset in &offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    let size = offsets.len() + 1;
+    pdf.extend_from_slice(format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn image_dict(width: u32, height: u32, color_space: &str, extra: &str) -> String {
+    format!(
+        "/Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /{color_space} \
+         /BitsPerComponent 8 {extra}"
+    )
+}
+
+/// The images extracted with no per-page limit and with one, which take different paths.
+fn extract_both_paths(pdf: &[u8], limit: u32) -> [Vec<crate::types::ExtractedImage>; 2] {
+    [None, Some(limit)].map(|max_images_per_page| {
+        let mut doc = NativeDocument::open_bytes(pdf).expect("open synthetic PDF");
+        extract_images_with_data(&mut doc, max_images_per_page, None, &Default::default())
+            .expect("extract images")
+            .0
+    })
+}
+
+const RGB_2X2: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 8, 7];
+
+#[test]
+fn soft_mask_becomes_the_alpha_of_its_image_and_is_not_returned_on_its_own() {
+    let base = image_dict(2, 2, "DeviceRGB", "/SMask 6 0 R");
+    let mask = image_dict(2, 2, "DeviceGray", "");
+    let pdf = painted_images_pdf(&[(&base, &RGB_2X2), (&mask, &[255, 128, 64, 0])]);
+
+    for images in extract_both_paths(&pdf, 1) {
+        assert_eq!(images.len(), 1);
+        assert!(!images[0].is_mask);
+        let pixels = image::load_from_memory(&images[0].data).unwrap();
+        assert_eq!(pixels.color(), image::ColorType::Rgba8);
+        assert_eq!(
+            pixels.into_rgba8().into_raw(),
+            [255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 9, 8, 7, 0]
+        );
+    }
+}
+
+#[test]
+fn soft_mask_decode_array_is_applied_to_the_alpha() {
+    let base = image_dict(2, 1, "DeviceGray", "/SMask 6 0 R");
+    let mask = image_dict(2, 1, "DeviceGray", "/Decode [1 0]");
+    let pdf = painted_images_pdf(&[(&base, &[10, 20]), (&mask, &[0, 200])]);
+
+    for images in extract_both_paths(&pdf, 5) {
+        assert_eq!(images.len(), 1);
+        let pixels = image::load_from_memory(&images[0].data).unwrap();
+        assert_eq!(pixels.color(), image::ColorType::La8);
+        assert_eq!(pixels.into_luma_alpha8().into_raw(), [10, 255, 20, 55]);
+    }
+}
+
+fn gray_jpeg(width: u32, height: u32, value: u8) -> Vec<u8> {
+    let mut jpeg = Vec::new();
+    image::GrayImage::from_pixel(width, height, image::Luma([value]))
+        .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+        .unwrap();
+    jpeg
+}
+
+#[test]
+fn jpeg_soft_mask_decode_array_is_applied_to_the_alpha() {
+    let base = image_dict(8, 8, "DeviceGray", "/SMask 6 0 R");
+    let mask = image_dict(8, 8, "DeviceGray", "/Decode [1 0] /Filter /DCTDecode");
+    let pdf = painted_images_pdf(&[(&base, &[10; 64]), (&mask, &gray_jpeg(8, 8, 255))]);
+
+    for images in extract_both_paths(&pdf, 5) {
+        assert_eq!(images.len(), 1);
+        let pixels = image::load_from_memory(&images[0].data).unwrap().into_luma_alpha8();
+        assert_eq!(pixels.get_pixel(3, 3).0, [10, 0]);
+    }
+}
+
+#[test]
+fn opaque_soft_mask_leaves_the_image_stream_as_stored() {
+    let jpeg = gray_jpeg(8, 8, 90);
+    let base = image_dict(8, 8, "DeviceGray", "/Filter /DCTDecode /SMask 6 0 R");
+    let mask = image_dict(8, 8, "DeviceGray", "/Decode [1 0] /Filter /DCTDecode");
+    let pdf = painted_images_pdf(&[(&base, &jpeg), (&mask, &gray_jpeg(8, 8, 0))]);
+
+    for images in extract_both_paths(&pdf, 5) {
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].format, "jpeg");
+        assert_eq!(images[0].data.as_ref(), jpeg.as_slice());
+    }
+}
+
+#[test]
+fn soft_mask_larger_than_its_image_keeps_its_resolution() {
+    let base = image_dict(1, 1, "DeviceRGB", "/SMask 6 0 R");
+    let mask = image_dict(2, 2, "DeviceGray", "");
+    let pdf = painted_images_pdf(&[(&base, &[1, 2, 3]), (&mask, &[0, 255, 255, 0])]);
+
+    for images in extract_both_paths(&pdf, 5) {
+        assert_eq!(images.len(), 1);
+        assert_eq!((images[0].width, images[0].height), (Some(2), Some(2)));
+        let pixels = image::load_from_memory(&images[0].data).unwrap().into_rgba8();
+        assert_eq!(pixels.into_raw(), [1, 2, 3, 0, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 0]);
+    }
+}
+
+#[test]
+fn stencil_mask_is_returned_flagged_beside_an_image_that_absorbs_its_soft_mask() {
+    let base = image_dict(2, 2, "DeviceRGB", "/Mask 6 0 R /SMask 7 0 R");
+    let stencil = "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ImageMask true /BitsPerComponent 1";
+    let mask = image_dict(2, 2, "DeviceGray", "");
+    let pdf = painted_images_pdf(&[(&base, &RGB_2X2), (stencil, &[0x40, 0x80]), (&mask, &[255, 128, 64, 0])]);
+
+    for images in extract_both_paths(&pdf, 2) {
+        let flags: Vec<bool> = images.iter().map(|image| image.is_mask).collect();
+        assert_eq!(flags, [false, true]);
+    }
+}
+
+#[test]
+fn soft_mask_of_an_image_that_cannot_be_composited_is_returned_flagged_as_a_mask() {
+    let base = image_dict(2, 2, "DeviceRGB", "/SMask 6 0 R");
+    let mask = image_dict(2, 2, "DeviceGray", "");
+    // Five bytes are too few for a 2x2 RGB raster.
+    let pdf = painted_images_pdf(&[(&base, &RGB_2X2[..5]), (&mask, &[255, 128, 64, 0])]);
+
+    for images in extract_both_paths(&pdf, 5) {
+        assert_eq!(images.iter().map(|image| image.is_mask).collect::<Vec<_>>(), [true]);
+    }
+}
+
+#[cfg(all(feature = "ocr", feature = "tokio-runtime"))]
+#[test]
+fn skipped_full_page_image_does_not_list_its_soft_mask() {
+    let base = image_dict(2, 2, "DeviceRGB", "/SMask 6 0 R");
+    let mask = image_dict(2, 2, "DeviceGray", "");
+    let pdf = painted_images_pdf(&[(&base, &RGB_2X2), (&mask, &[255, 128, 64, 0])]);
+    let mut doc = NativeDocument::open_bytes(&pdf).expect("open synthetic PDF");
+    // A one-point page makes the painted image cover all of it.
+    let candidates = std::collections::HashMap::from([(1, (1.0, 1.0))]);
+
+    let (images, _) = extract_images_with_data(&mut doc, None, None, &candidates).expect("extract images");
+
+    let formats: Vec<&str> = images.iter().map(|image| image.format.as_ref()).collect();
+    assert_eq!(formats, ["skipped"]);
+}

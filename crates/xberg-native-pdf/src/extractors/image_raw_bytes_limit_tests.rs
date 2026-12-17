@@ -49,6 +49,7 @@ fn handle(doc: &crate::PdfDocument, inline: bool) -> PdfImageHandle<'_> {
         is_inline: inline,
         paint_order: 0,
         referenced_mask: false,
+        referenced_soft_mask: false,
         bbox: crate::geometry::Rect::new(0.0, 0.0, 1.0, 1.0),
         rotation_degrees: 0.0,
         ctm: crate::content::Matrix::identity(),
@@ -56,6 +57,7 @@ fn handle(doc: &crate::PdfDocument, inline: bool) -> PdfImageHandle<'_> {
         source,
         color_space_resources: Default::default(),
         indexed_base: None,
+        page_index: None,
     }
 }
 

@@ -561,8 +561,22 @@ fn skip_bracket_array_scan(data: &[u8], start: usize) -> usize {
                     continue;
                 }
             }
+            b'%' => {
+                i = skip_comment_raw(data, i);
+                continue;
+            }
             _ => {}
         }
+        i += 1;
+    }
+    i
+}
+
+/// Offset of the end-of-line byte that ends the `%` comment starting at `i`, or
+/// `data.len()` when the comment runs to the end of the data. The EOL itself is
+/// white space and is left for the caller.
+fn skip_comment_raw(data: &[u8], mut i: usize) -> usize {
+    while i < data.len() && data[i] != b'\n' && data[i] != b'\r' {
         i += 1;
     }
     i
@@ -1388,7 +1402,10 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
 
                 let is_match = match data[pos] {
                     b'B' => is_bounded_two_byte_operator(data, pos, b'T'),
-                    b'D' => is_bounded_two_byte_operator(data, pos, b'o'),
+                    b'D' => {
+                        is_bounded_two_byte_operator(data, pos, b'o')
+                            && !matches!(lex_do_context(data, pos), DoContext::InComment | DoContext::InName)
+                    }
                     _ => false,
                 };
                 if is_match {
@@ -1466,7 +1483,11 @@ fn prescan_text_regions(data: &[u8]) -> Option<PrescanResult> {
 /// substring inside another token. Pure code motion out of
 /// prescan_text_regions. ~keep
 fn is_boundary(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'\0' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+        )
 }
 
 /// Checks whether `data[pos..pos+2]` is a boundary-delimited two-byte
@@ -1580,8 +1601,86 @@ fn build_ctm_regions(data: &[u8], text_positions: &[usize]) -> Option<PrescanRes
 /// executed and its text is lost (xberg-io/xberg#3384). Returns `pos` when no
 /// name precedes the operator.
 fn do_operand_start(data: &[u8], pos: usize) -> usize {
+    match lex_do_context(data, pos) {
+        DoContext::Operator(Some(start)) => start,
+        DoContext::Operator(None) | DoContext::InComment | DoContext::InName => pos,
+        DoContext::Unknown => backward_do_operand_start(data, pos),
+    }
+}
+
+/// What the `Do` candidate at a position is, per a forward lex of the lines before it.
+enum DoContext {
+    /// An operator; holds the start of the `/Name` operand directly before it.
+    Operator(Option<usize>),
+    /// The two bytes sit inside a `%` comment, so they are not an operator.
+    InComment,
+    /// The two bytes are the tail of a name token such as `/Do`.
+    InName,
+    /// No line boundary within the window, so the lex has no safe starting point.
+    Unknown,
+}
+
+/// Bytes before a `Do` that the forward lex reads.
+const DO_LEX_WINDOW: usize = 1024;
+
+/// Lexes forward from a line start shortly before `pos` with the lexer's own
+/// white space (NUL included) and comment rules, which a backward walk cannot
+/// apply: a `%` is only a comment start when read from its line's start.
+fn lex_do_context(data: &[u8], pos: usize) -> DoContext {
+    let floor = pos.saturating_sub(DO_LEX_WINDOW);
+    let mut i = floor;
+    if floor > 0 {
+        match data[floor..pos].iter().position(|&b| b == b'\n' || b == b'\r') {
+            Some(rel) => i = floor + rel + 1,
+            None => return DoContext::Unknown,
+        }
+    }
+    let mut name: Option<usize> = None;
+    while i < pos {
+        match data[i] {
+            b if is_whitespace(b) => i += 1,
+            b'%' => {
+                i = skip_comment_raw(data, i);
+                if i >= pos {
+                    return DoContext::InComment;
+                }
+            }
+            b'/' => {
+                let start = i;
+                i = skip_name_raw(data, i);
+                if i > pos {
+                    return DoContext::InName;
+                }
+                name = Some(start);
+            }
+            b'(' => {
+                name = None;
+                i = skip_literal_string_raw(data, i).unwrap_or(i + 1);
+            }
+            b'[' => {
+                name = None;
+                i = skip_array_raw(data, i).unwrap_or(i + 1);
+            }
+            b'<' | b'>' | b']' | b')' | b'{' | b'}' => {
+                name = None;
+                i += 1;
+            }
+            _ => {
+                name = None;
+                while i < pos && !is_whitespace_or_delimiter(data[i]) {
+                    i += 1;
+                }
+            }
+        }
+    }
+    DoContext::Operator(name)
+}
+
+/// Backward walk used when `lex_do_context` has no line start to begin from. It
+/// cannot see a comment between the name and the operator.
+fn backward_do_operand_start(data: &[u8], pos: usize) -> usize {
     let mut end = pos;
-    while end > 0 && data[end - 1].is_ascii_whitespace() {
+    while end > 0 && is_whitespace(data[end - 1]) {
         end -= 1;
     }
     let mut start = end;
@@ -1684,6 +1783,84 @@ fn is_bounded_top_level_cm(region: &[u8], tok_start: usize, i: usize) -> bool {
     before_ok && after_ok
 }
 
+/// Start of the `<< ... >>` dictionary ending at `end`, matching nested pairs, or
+/// `None` when it is not closed above `floor`.
+fn dict_start(data: &[u8], end: usize, floor: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut p = end;
+    while p > floor {
+        let pair = if p >= floor + 2 {
+            &data[p - 2..p]
+        } else {
+            &data[p - 1..p]
+        };
+        match pair {
+            b">>" => {
+                depth += 1;
+                p -= 2;
+            }
+            b"<<" => {
+                depth -= 1;
+                p -= 2;
+                if depth == 0 {
+                    return Some(p);
+                }
+            }
+            _ => p -= 1,
+        }
+    }
+    None
+}
+
+/// Start of the operands of the BDC/BMC at `op_start`: the tag name and, for BDC,
+/// the properties name or `<< ... >>` dictionary. Walking back over operands
+/// rather than to the line start keeps a preceding operator whose operand list
+/// wraps onto this line (`1 0 0 1\n4 4.29 cm /P BDC`) out of the region. Falls
+/// back to the line start when the operands do not parse, and never goes below
+/// `floor`.
+fn marked_content_operands_start(data: &[u8], op_start: usize, floor: usize) -> usize {
+    let skip_ws = |mut p: usize| {
+        while p > floor && data[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        p
+    };
+    let name_start = |end: usize| {
+        let mut p = end;
+        while p > floor
+            && !data[p - 1].is_ascii_whitespace()
+            && !matches!(data[p - 1], b'/' | b'<' | b'>' | b'[' | b']' | b'(' | b')')
+        {
+            p -= 1;
+        }
+        (p > floor && data[p - 1] == b'/').then(|| p - 1)
+    };
+    let is_bdc = data[op_start + 1] == b'D';
+    let operands = (|| {
+        let mut p = skip_ws(op_start);
+        if !is_bdc {
+            return name_start(p);
+        }
+        if p >= floor + 2 && &data[p - 2..p] == b">>" {
+            p = dict_start(data, p, floor)?;
+        } else {
+            p = name_start(p)?;
+        }
+        let tag_end = skip_ws(p);
+        if tag_end == p {
+            return None;
+        }
+        name_start(tag_end)
+    })();
+    operands.unwrap_or_else(|| {
+        let mut line_start = op_start;
+        while line_start > floor && data[line_start - 1] != b'\n' && data[line_start - 1] != b'\r' {
+            line_start -= 1;
+        }
+        line_start
+    })
+}
+
 /// Scan backward from `pos` to find any immediately preceding BDC/BMC operator.
 /// Returns the position of the BDC/BMC if found within 256 bytes, otherwise `pos`.
 fn find_preceding_marked_content(data: &[u8], pos: usize) -> usize {
@@ -1696,14 +1873,7 @@ fn find_preceding_marked_content(data: &[u8], pos: usize) -> usize {
             let before_ok = op_start == 0 || !data[op_start - 1].is_ascii_alphanumeric();
             let after_ok = i + 1 >= data.len() || !data[i + 1].is_ascii_alphanumeric();
             if before_ok && after_ok {
-                // For BDC, scan further back to include the tag and properties dict
-                // e.g., "/Span << /MCID 0 >> BDC"
-                // Find the start of the line/command ~keep
-                let mut line_start = op_start;
-                while line_start > scan_start && data[line_start - 1] != b'\n' && data[line_start - 1] != b'\r' {
-                    line_start -= 1;
-                }
-                return line_start;
+                return marked_content_operands_start(data, op_start, scan_start);
             }
         }
     }
@@ -2638,36 +2808,35 @@ fn build_text_positioning_operator(name: &str, operands: &[Object]) -> Option<Op
 
 /// Builds `Tj`/`TJ`/`'`/`"` operators. `None` if `name` isn't one of these.
 /// Pure code motion out of `build_operator`'s dispatch match. ~keep
-fn build_text_showing_operator(name: &str, operands: &[Object]) -> Option<Operator> {
+fn build_text_showing_operator(name: &str, operands: &mut [Object]) -> Option<Operator> {
     Some(match name {
         "Tj" => {
-            let text = get_string(operands, 0).unwrap_or_default();
+            let text = take_string(operands, 0).unwrap_or_default();
             Operator::Tj { text }
         }
         "TJ" => {
-            let elements = if let Some(array) = get_array(operands, 0) {
-                array
-                    .iter()
+            let elements = match operands.get_mut(0) {
+                Some(Object::Array(array)) => std::mem::take(array)
+                    .into_iter()
                     .filter_map(|obj| match obj {
-                        Object::String(s) => Some(TextElement::String(s.clone())),
-                        Object::Integer(i) => Some(TextElement::Offset(*i as f32)),
-                        Object::Real(r) => Some(TextElement::Offset(*r as f32)),
+                        Object::String(s) => Some(TextElement::String(s)),
+                        Object::Integer(i) => Some(TextElement::Offset(i as f32)),
+                        Object::Real(r) => Some(TextElement::Offset(r as f32)),
                         _ => None,
                     })
-                    .collect()
-            } else {
-                Vec::new()
+                    .collect(),
+                _ => Vec::new(),
             };
             Operator::TJ { array: elements }
         }
         "'" => {
-            let text = get_string(operands, 0).unwrap_or_default();
+            let text = take_string(operands, 0).unwrap_or_default();
             Operator::Quote { text }
         }
         "\"" => {
             let word_space = get_number(operands, 0).unwrap_or(0.0);
             let char_space = get_number(operands, 1).unwrap_or(0.0);
-            let text = get_string(operands, 2).unwrap_or_default();
+            let text = take_string(operands, 2).unwrap_or_default();
             Operator::DoubleQuote {
                 word_space,
                 char_space,
@@ -2681,7 +2850,7 @@ fn build_text_showing_operator(name: &str, operands: &[Object]) -> Option<Operat
 /// Builds `Tc`/`Tw`/`Tz`/`TL`/`Tf`/`Tr`/`Ts` operators. `None` if `name`
 /// isn't one of these. Pure code motion out of `build_operator`'s dispatch
 /// match. ~keep
-fn build_text_state_operator(name: &str, operands: &[Object]) -> Option<Operator> {
+fn build_text_state_operator(name: &str, operands: &mut [Object]) -> Option<Operator> {
     Some(match name {
         "Tc" => {
             let char_space = get_number(operands, 0).unwrap_or(0.0);
@@ -2700,7 +2869,7 @@ fn build_text_state_operator(name: &str, operands: &[Object]) -> Option<Operator
             Operator::TL { leading }
         }
         "Tf" => {
-            let font = get_name(operands, 0).unwrap_or("").to_string();
+            let font = take_name(operands, 0).unwrap_or_default();
             let size = get_number(operands, 1).unwrap_or(12.0);
             Operator::Tf { font, size }
         }
@@ -3027,17 +3196,21 @@ fn build_ext_state_operator(name: &str, operands: &[Object]) -> Option<Operator>
 /// Builds `BMC`/`BDC`/`EMC` marked content operators (for tagged PDF
 /// structure), ISO 32000-1:2008 §14.6. `None` if `name` isn't one of these.
 /// Pure code motion out of `build_operator`'s dispatch match. ~keep
-fn build_marked_content_operator(name: &str, operands: &[Object]) -> Option<Operator> {
+fn build_marked_content_operator(name: &str, operands: &mut [Object]) -> Option<Operator> {
     Some(match name {
         "BMC" => {
-            let tag = get_name(operands, 0).unwrap_or("").to_string();
+            let tag = take_name(operands, 0).unwrap_or_default();
             Operator::BeginMarkedContent { tag }
         }
         "BDC" => {
             // Begin marked content with properties: tag properties BDC
             // properties can be a dictionary or a name (reference to /Properties resource) ~keep
-            let tag = get_name(operands, 0).unwrap_or("").to_string();
-            let properties = Box::new(operands.get(1).cloned().unwrap_or(Object::Null));
+            let tag = take_name(operands, 0).unwrap_or_default();
+            let properties = Box::new(
+                operands
+                    .get_mut(1)
+                    .map_or(Object::Null, |object| std::mem::replace(object, Object::Null)),
+            );
             Operator::BeginMarkedContentDict { tag, properties }
         }
         "EMC" => Operator::EndMarkedContent,
@@ -3063,23 +3236,24 @@ fn fixed_arity(name: &str) -> Option<usize> {
     })
 }
 
-fn build_operator(name: &str, operands: SmallVec<[Object; 6]>) -> Operator {
+fn build_operator(name: &str, mut operands: SmallVec<[Object; 6]>) -> Operator {
     // Trim to the operator's own operands before any builder reads them by
     // index. A shorter operand list is left alone so a truncated operator
     // keeps its existing defaults. ~keep
-    let seen = match fixed_arity(name) {
-        Some(arity) if operands.len() > arity => &operands[operands.len() - arity..],
-        _ => &operands[..],
+    let first_seen = match fixed_arity(name) {
+        Some(arity) if operands.len() > arity => operands.len() - arity,
+        _ => 0,
     };
-    if let Some(op) = build_text_positioning_operator(name, seen) {
+    if let Some(op) = build_text_showing_operator(name, &mut operands[first_seen..]) {
         return op;
     }
-    if let Some(op) = build_text_showing_operator(name, seen) {
+    if let Some(op) = build_text_positioning_operator(name, &operands[first_seen..]) {
         return op;
     }
-    if let Some(op) = build_text_state_operator(name, seen) {
+    if let Some(op) = build_text_state_operator(name, &mut operands[first_seen..]) {
         return op;
     }
+    let seen = &operands[first_seen..];
     if let Some(op) = build_state_stack_operator(name, seen) {
         return op;
     }
@@ -3101,7 +3275,7 @@ fn build_operator(name: &str, operands: SmallVec<[Object; 6]>) -> Operator {
     if let Some(op) = build_ext_state_operator(name, seen) {
         return op;
     }
-    if let Some(op) = build_marked_content_operator(name, seen) {
+    if let Some(op) = build_marked_content_operator(name, &mut operands[first_seen..]) {
         return op;
     }
 
@@ -3126,16 +3300,23 @@ fn get_integer(operands: &[Object], index: usize) -> Option<i64> {
     operands.get(index).and_then(|obj| obj.as_integer())
 }
 
-fn get_string(operands: &[Object], index: usize) -> Option<Vec<u8>> {
-    operands.get(index).and_then(|obj| obj.as_string().map(|s| s.to_vec()))
+/// Moves the string operand out, leaving an empty one, so a shown string is not copied.
+fn take_string(operands: &mut [Object], index: usize) -> Option<Vec<u8>> {
+    match operands.get_mut(index) {
+        Some(Object::String(s)) => Some(std::mem::take(s)),
+        _ => None,
+    }
+}
+
+fn take_name(operands: &mut [Object], index: usize) -> Option<String> {
+    match operands.get_mut(index) {
+        Some(Object::Name(name)) => Some(std::mem::take(name)),
+        _ => None,
+    }
 }
 
 fn get_name(operands: &[Object], index: usize) -> Option<&str> {
     operands.get(index).and_then(|obj| obj.as_name())
-}
-
-fn get_array(operands: &[Object], index: usize) -> Option<&Vec<Object>> {
-    operands.get(index).and_then(|obj| obj.as_array())
 }
 
 /// Parse an inline image sequence (BI...ID...EI).
@@ -3719,6 +3900,7 @@ fn skip_array_raw(data: &[u8], i: usize) -> Option<usize> {
                     pos += 1;
                 }
             }
+            b'%' => pos = skip_comment_raw(data, pos),
             _ => pos += 1,
         }
     }
@@ -4041,7 +4223,12 @@ fn parse_name_fast(data: &[u8], start: usize) -> (String, usize) {
     while i < data.len() && !is_whitespace_or_delimiter(data[i]) {
         i += 1;
     }
-    let name = String::from_utf8_lossy(&data[name_start..i]).to_string();
+    let raw = &data[name_start..i];
+    let name = if raw.contains(&b'#') {
+        crate::lexer::decode_name_escapes(raw)
+    } else {
+        String::from_utf8_lossy(raw).to_string()
+    };
     (name, i)
 }
 
@@ -4561,8 +4748,8 @@ fn parse_text_operator_fast(input: &[u8]) -> Option<(&[u8], Operator)> {
                     b"ET" => Operator::EndText,
                     b"BT" => Operator::BeginText,
                     b"Tf" => {
-                        let font = match &operands[0] {
-                            Some(FastOperand::Name(n)) => n.clone(),
+                        let font = match operands[0].take() {
+                            Some(FastOperand::Name(n)) => n,
                             _ => String::new(),
                         };
                         let size = match &operands[1] {
@@ -5854,6 +6041,59 @@ mod tests {
         let ops = parse_content_stream(stream).unwrap();
         assert_eq!(ops.len(), 1);
         assert!(matches!(ops[0], Operator::CloseFillStroke));
+    }
+
+    #[test]
+    fn text_showing_operators_move_their_strings_out_of_the_operands() {
+        let operands = |items: Vec<Object>| items.into_iter().collect::<SmallVec<[Object; 6]>>();
+        assert_eq!(
+            build_operator("Tj", operands(vec![Object::String(b"ab".to_vec())])),
+            Operator::Tj { text: b"ab".to_vec() }
+        );
+        assert_eq!(
+            build_operator("'", operands(vec![Object::String(b"q".to_vec())])),
+            Operator::Quote { text: b"q".to_vec() }
+        );
+        assert_eq!(
+            build_operator(
+                "\"",
+                operands(vec![
+                    Object::Real(1.5),
+                    Object::Integer(2),
+                    Object::String(b"dq".to_vec())
+                ])
+            ),
+            Operator::DoubleQuote {
+                word_space: 1.5,
+                char_space: 2.0,
+                text: b"dq".to_vec()
+            }
+        );
+        assert_eq!(
+            build_operator(
+                "TJ",
+                operands(vec![Object::Array(vec![
+                    Object::String(b"A".to_vec()),
+                    Object::Integer(-120),
+                    Object::Name("skipped".into()),
+                    Object::Real(7.5),
+                    Object::String(b"B".to_vec()),
+                ])])
+            ),
+            Operator::TJ {
+                array: vec![
+                    TextElement::String(b"A".to_vec()),
+                    TextElement::Offset(-120.0),
+                    TextElement::Offset(7.5),
+                    TextElement::String(b"B".to_vec()),
+                ]
+            }
+        );
+        assert_eq!(build_operator("Tj", SmallVec::new()), Operator::Tj { text: Vec::new() });
+        assert_eq!(
+            build_operator("TJ", operands(vec![Object::Integer(1)])),
+            Operator::TJ { array: Vec::new() }
+        );
     }
 
     #[test]
@@ -8034,5 +8274,156 @@ mod tests {
 
         let has_emc = ops.iter().any(|op| matches!(op, Operator::EndMarkedContent));
         assert!(has_emc, "EndMarkedContent (EMC) must be preserved in tagged PDF output");
+    }
+
+    fn text_only_ops_debug(stream: &[u8]) -> Vec<String> {
+        let mut ops = Vec::new();
+        parse_and_execute_text_only(stream, |op| {
+            ops.push(format!("{op:?}"));
+            Ok(())
+        })
+        .unwrap();
+        ops
+    }
+
+    fn large_stream_with_tail(tail: &[u8]) -> Vec<u8> {
+        let mut cs = b"0 0 m 1 1 l S\n".repeat(20_000);
+        cs.extend_from_slice(tail);
+        assert!(cs.len() > 256 * 1024, "stream must exceed 256KB prescan threshold");
+        cs
+    }
+
+    #[test]
+    fn wrapped_cm_before_bdc_parses_like_the_one_line_form() {
+        let text = b"/P << /MCID 1 >> BDC\nBT /F1 12 Tf 1 0 0 1 100 700 Tm (beta) Tj ET\nEMC\n";
+        let wrapped = large_stream_with_tail(&[b"1 0 0 1\n4 4.29 cm ".as_slice(), text].concat());
+        let oneline = large_stream_with_tail(&[b"1 0 0 1 4 4.29 cm ".as_slice(), text].concat());
+
+        let expected = text_only_ops_debug(&oneline);
+        assert!(
+            expected.iter().any(|op| op.contains("Cm") && op.contains("4.29")),
+            "one-line control must apply the translation, got: {expected:?}"
+        );
+        assert_eq!(text_only_ops_debug(&wrapped), expected);
+    }
+
+    #[test]
+    fn wrapped_properties_dict_before_bdc_parses_like_the_one_line_form() {
+        let tail = |sep: &[u8]| {
+            let mut t = b"1 0 0 1 4 4.29 cm /P << /MCID 1".to_vec();
+            t.extend_from_slice(sep);
+            t.extend_from_slice(b">> BDC\nBT /F1 12 Tf 1 0 0 1 100 700 Tm (beta) Tj ET\nEMC\n");
+            large_stream_with_tail(&t)
+        };
+        let expected = text_only_ops_debug(&tail(b" "));
+        assert!(
+            expected.iter().any(|op| op.contains("Tj")),
+            "one-line control must keep the text, got: {expected:?}"
+        );
+        assert_eq!(text_only_ops_debug(&tail(b"\n")), expected);
+    }
+
+    fn do_names(stream: &[u8]) -> Vec<String> {
+        let mut names = Vec::new();
+        parse_and_execute_text_only(stream, |op| {
+            if let Operator::Do { name } = op {
+                names.push(name);
+            }
+            Ok(())
+        })
+        .unwrap();
+        names
+    }
+
+    fn shown_strings(stream: &[u8]) -> Vec<Vec<u8>> {
+        let mut shown = Vec::new();
+        parse_and_execute_text_only(stream, |op| {
+            match op {
+                Operator::Tj { text } | Operator::Quote { text } => shown.push(text),
+                Operator::TJ { array } => {
+                    for el in array {
+                        if let TextElement::String(s) = el {
+                            shown.push(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        shown
+    }
+
+    fn path_padding() -> Vec<u8> {
+        let mut pad = Vec::new();
+        for i in 0..14000u32 {
+            pad.extend_from_slice(
+                format!("{}.0 {}.0 m {}.0 {}.0 l n\n", i % 500, (i * 7) % 500, i % 97, i % 89).as_bytes(),
+            );
+        }
+        assert!(pad.len() > 256 * 1024);
+        pad
+    }
+
+    #[test]
+    fn do_name_survives_nul_and_comment_separators_in_a_large_stream() {
+        let pad = path_padding();
+        let seps: [(&str, &str); 7] = [
+            ("space", " "),
+            ("NUL", "\0"),
+            ("two NUL", "\0\0"),
+            ("form feed", "\x0c"),
+            ("comment LF", " % c\n"),
+            ("comment CR", " % c\r"),
+            ("comment holding Do", " % /X Do\n"),
+        ];
+        for (label, sep) in seps {
+            let tail = format!("q 1 0 0 1 4 4 cm /Fm0{sep}Do Q\n");
+            let small = do_names(tail.as_bytes());
+            let mut large_stream = pad.clone();
+            large_stream.extend_from_slice(tail.as_bytes());
+            let large = do_names(&large_stream);
+            assert_eq!(small, ["Fm0"], "small stream, separator {label}");
+            assert_eq!(large, ["Fm0"], "large stream, separator {label}");
+        }
+    }
+
+    #[test]
+    fn do_name_before_a_comment_naming_another_xobject_is_the_real_operand() {
+        let mut stream = path_padding();
+        stream.extend_from_slice(b"q /Real % /Decoy\nDo Q\n");
+        assert_eq!(do_names(&stream), ["Real"]);
+    }
+
+    #[test]
+    fn a_comment_in_a_skipped_array_does_not_end_it_early() {
+        let cases: [(&str, &[u8]); 3] = [
+            ("bracket in comment", b"[ (a) % ]\n (b) ] TJ"),
+            ("paren in comment", b"[ (a) % (\n ] TJ"),
+            ("dash array", b"[ 3 % ]\n 2 ] 0 d"),
+        ];
+        for (label, src) in cases {
+            let end = src.iter().rposition(|&b| b == b']').unwrap() + 1;
+            assert_eq!(skip_array_raw(src, 0), Some(end), "skip_array_raw, {label}");
+            assert_eq!(skip_bracket_array_scan(src, 0), end, "skip_bracket_array_scan, {label}");
+        }
+    }
+
+    #[test]
+    fn a_comment_in_a_text_array_keeps_the_shown_strings_in_a_large_stream() {
+        let tails: [&[u8]; 3] = [
+            b"BT /F1 12 Tf [ (alpha) % ]\n ] TJ ET\n",
+            b"BT /F1 12 Tf [ (alpha) % (\n ] TJ ET\n",
+            b"[ 3 % ]\n 2 ] 0 d BT /F1 12 Tf (alpha) Tj ET\n",
+        ];
+        let pad = path_padding();
+        for tail in tails {
+            let small = shown_strings(tail);
+            assert_eq!(small, [b"alpha".to_vec()], "small stream");
+            let mut large_stream = pad.clone();
+            large_stream.extend_from_slice(tail);
+            assert_eq!(shown_strings(&large_stream), small, "large stream");
+        }
     }
 }

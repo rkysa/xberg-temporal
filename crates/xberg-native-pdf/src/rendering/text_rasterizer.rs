@@ -28,12 +28,14 @@ use crate::vendor::fontdb;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use skrifa::font::Kind;
+use skrifa::font::glyph::outline::DrawOptions;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::metrics::GlyphMetrics;
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::raw::tables::cmap::PlatformId;
-use skrifa::{FontRef, GlyphId, MetadataProvider};
+use skrifa::{DrawMemory, FontRef, GlyphId, MetadataProvider};
 use tiny_skia::{Paint, PathBuilder, Pixmap, Transform};
 
 /// Outline pen that converts fontations paths to tiny-skia paths.
@@ -192,6 +194,83 @@ impl<'a> OutlineFace<'a> {
     }
 }
 
+/// Where `paint_codes` finds the outlines of a font painted code by code.
+enum DirectFace<'a, 'f> {
+    Sfnt(&'a OutlineFace<'f>),
+    /// An embedded Type 1 program (`/FontFile`), which has no cmap or CFF
+    /// charset: its glyphs are found by name.
+    Type1(&'a skrifa::Font),
+}
+
+impl DirectFace<'_, '_> {
+    fn units_per_em(&self) -> f32 {
+        match self {
+            Self::Sfnt(face) => face.units_per_em(),
+            Self::Type1(font) => f32::from(font.units_per_em()),
+        }
+    }
+
+    /// The glyph for a simple font's code when neither a CFF map nor a
+    /// CIDToGIDMap resolves it; 0 when the font has none.
+    fn simple_glyph(&self, info: &crate::fonts::FontInfo, code: u8) -> u16 {
+        match self {
+            Self::Sfnt(face) => face.cmap_byte_to_gid(code).unwrap_or(0),
+            Self::Type1(font) => type1_glyph(font, info, code).map_or(0, |glyph| glyph.to_u32() as u16),
+        }
+    }
+
+    fn outline_glyph(&self, glyph: GlyphId, pen: &mut SkiaOutlineBuilder<'_>) -> Option<()> {
+        match self {
+            Self::Sfnt(face) => face.outline_glyph(glyph, pen),
+            Self::Type1(font) => {
+                let outline = font.outline_glyphs().get(glyph)?;
+                outline
+                    .draw(&DrawOptions::default(), DrawMemory::Scratch, pen)
+                    .ok()
+                    .map(|_| ())
+            }
+        }
+    }
+}
+
+/// The glyph a simple font's code selects in its embedded Type 1 program,
+/// following the font's encoding (ISO 32000-1 9.6.6.1): a `/Differences`
+/// name, else the base encoding's glyph, which is the program's own built-in
+/// encoding when `/Encoding` names none.
+fn type1_glyph(font: &skrifa::Font, info: &crate::fonts::FontInfo, code: u8) -> Option<GlyphId> {
+    use crate::fonts::Encoding;
+
+    let Kind::Type1(program) = font.kind() else {
+        return None;
+    };
+    // A built-in encoding names `.notdef` for every code it leaves empty. ~keep
+    let real = |glyph: &GlyphId| *glyph != GlyphId::NOTDEF;
+    let by_name = |name: &str| font.glyph_by_name(name).filter(real);
+    let named_base = || crate::fonts::cff_encoding::base_encoding_glyph_name(&info.encoding, code).and_then(by_name);
+    let builtin = || program.encoding()?.glyph_name(code).and_then(by_name);
+    // The loader's character finds the glyph through the program's glyph names. ~keep
+    let loader_base = || match &info.encoding {
+        Encoding::Custom(chars) => chars
+            .get(&code)
+            .and_then(|&ch| font.charmap().map_unicode(ch))
+            .filter(real),
+        _ => named_base(),
+    };
+    // A base encoding `/Encoding` names wins, falling back to the built-in encoding for a program
+    // whose glyph names have no Unicode; with none named the built-in encoding is the base. ~keep
+    let base = || {
+        if info.has_explicit_base_encoding {
+            loader_base().or_else(builtin)
+        } else {
+            builtin().or_else(loader_base)
+        }
+    };
+    info.diff_glyph_names
+        .get(&code)
+        .and_then(|name| by_name(name))
+        .or_else(base)
+}
+
 /// Process-wide cache for the system font database.
 ///
 /// `fontdb::Database::load_system_fonts()` walks every font directory on
@@ -230,12 +309,18 @@ fn system_fontdb() -> std::sync::Arc<fontdb::Database> {
             // processor shall support the Adobe predefined character
             // collections even when the PDF embeds no outlines for them. ~keep
             #[cfg(feature = "cjk-render-fallback")]
-            db.load_font_data(
-                crate::fonts::form_fallback::font_bytes(crate::fonts::form_fallback::Fallback::Cjk).to_vec(),
-            );
+            db.load_font_shared(bundled_cjk_bytes());
             std::sync::Arc::new(db)
         })
         .clone()
+}
+
+/// The bundled Droid Sans Fallback bytes, copied out of the binary once and
+/// shared by the system font database and the render-time CJK fallback face.
+#[cfg(feature = "cjk-render-fallback")]
+fn bundled_cjk_bytes() -> Arc<Vec<u8>> {
+    static BYTES: std::sync::OnceLock<Arc<Vec<u8>>> = std::sync::OnceLock::new();
+    Arc::clone(BYTES.get_or_init(|| Arc::new(crate::fonts::form_fallback::render_cjk_fallback_bytes().to_vec())))
 }
 
 fn bundled_latin_face(text: &str, bold: bool) -> Option<Arc<Vec<u8>>> {
@@ -257,34 +342,129 @@ fn bundled_latin_face(text: &str, bold: bool) -> Option<Arc<Vec<u8>>> {
     Some(Arc::clone(cached.get_or_init(|| Arc::new(bytes.to_vec()))))
 }
 
-/// Process-wide cache mapping fontdb::ID → (font bytes, face index).
-///
-/// Without this cache, `load_font_data` calls `with_face_data(...to_vec())`
-/// which clones the entire font binary (often 300–500 KB for Liberation Serif
-/// or Times New Roman) on every `render_text` call. A two-page text PDF can
-/// trigger hundreds of such clones per render pass. This cache reduces each
-/// subsequent access to a cheap `Arc::clone`.
-static FONT_BYTES_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<fontdb::ID, (Arc<Vec<u8>>, u32)>>,
-> = std::sync::OnceLock::new();
+/// Default byte budget of the process-wide font file cache.
+const DEFAULT_FONT_FILE_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
-fn cached_font_bytes(id: fontdb::ID, db: &fontdb::Database) -> Option<(Arc<Vec<u8>>, u32)> {
-    let cache = FONT_BYTES_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&id) {
-            return Some(entry.clone());
+/// Byte-weighted LRU of whole-file font bytes, keyed by file path.
+///
+/// Every face of a `.ttc` collection resolves to the same path, so the file is
+/// read and held once rather than once per face (20-70 MB for CJK
+/// collections). Embedded sources (`Source::Binary`) bypass the cache: the
+/// database already owns their bytes and the `Arc` is shared as is. When the
+/// total exceeds the budget the least recently used files are evicted, along
+/// with the parsed faces built over them; the entry just inserted always
+/// stays, so a single font larger than the budget is still served.
+struct FontFileCache {
+    entries: HashMap<std::path::PathBuf, (Arc<Vec<u8>>, u64)>,
+    total_bytes: usize,
+    budget_bytes: usize,
+    tick: u64,
+}
+
+impl FontFileCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            budget_bytes: DEFAULT_FONT_FILE_CACHE_BYTES,
+            tick: 0,
         }
     }
-    let mut result: Option<(Arc<Vec<u8>>, u32)> = None;
-    db.with_face_data(id, |data, index| {
-        result = Some((Arc::new(data.to_vec()), index));
-    });
-    if let Some(ref entry) = result {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(id, entry.clone());
+
+    fn get(&mut self, path: &std::path::Path) -> Option<Arc<Vec<u8>>> {
+        self.tick += 1;
+        let tick = self.tick;
+        let (data, last_used) = self.entries.get_mut(path)?;
+        *last_used = tick;
+        Some(Arc::clone(data))
     }
-    result
+
+    /// Insert `data` for `path` (keeping an existing entry), then evict down to
+    /// the budget. Returns the shared bytes and the evicted buffers.
+    fn insert(&mut self, path: &std::path::Path, data: Arc<Vec<u8>>) -> (Arc<Vec<u8>>, Vec<Arc<Vec<u8>>>) {
+        if let Some(existing) = self.get(path) {
+            return (existing, Vec::new());
+        }
+        self.total_bytes += data.len();
+        self.entries.insert(path.to_path_buf(), (Arc::clone(&data), self.tick));
+        (data, self.evict_to_budget(Some(path)))
+    }
+
+    fn evict_to_budget(&mut self, keep: Option<&std::path::Path>) -> Vec<Arc<Vec<u8>>> {
+        let mut evicted = Vec::new();
+        while self.total_bytes > self.budget_bytes {
+            let oldest = self
+                .entries
+                .iter()
+                .filter(|(path, _)| Some(path.as_path()) != keep)
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(path, _)| path.clone());
+            let Some(path) = oldest else { break };
+            if let Some((data, _)) = self.entries.remove(&path) {
+                self.total_bytes -= data.len();
+                evicted.push(data);
+            }
+        }
+        evicted
+    }
+
+    fn clear(&mut self) -> Vec<Arc<Vec<u8>>> {
+        self.total_bytes = 0;
+        self.entries.drain().map(|(_, (data, _))| data).collect()
+    }
+}
+
+static FONT_FILE_CACHE: std::sync::OnceLock<std::sync::Mutex<FontFileCache>> = std::sync::OnceLock::new();
+
+fn font_file_cache() -> &'static std::sync::Mutex<FontFileCache> {
+    FONT_FILE_CACHE.get_or_init(|| std::sync::Mutex::new(FontFileCache::new()))
+}
+
+/// Drop the parsed faces built over evicted font files; they would otherwise
+/// keep the evicted bytes alive.
+fn drop_faces_over(evicted: &[Arc<Vec<u8>>]) {
+    if evicted.is_empty() {
+        return;
+    }
+    if let Some(cache) = FACE_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, face| !evicted.iter().any(|data| Arc::ptr_eq(data, &face.data)));
+    }
+}
+
+/// Release every cached font file and the faces parsed from them.
+pub(crate) fn clear_font_file_cache() {
+    let evicted = font_file_cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    drop_faces_over(&evicted);
+}
+
+/// Set the byte budget of the font file cache, evicting down to it immediately.
+pub(crate) fn set_font_file_cache_budget(bytes: usize) {
+    let evicted = {
+        let mut guard = font_file_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.budget_bytes = bytes;
+        guard.evict_to_budget(None)
+    };
+    drop_faces_over(&evicted);
+}
+
+fn cached_font_bytes(id: fontdb::ID, db: &fontdb::Database) -> Option<(Arc<Vec<u8>>, u32)> {
+    let info = db.face(id)?;
+    match &info.source {
+        fontdb::Source::Binary(data) => Some((Arc::clone(data), info.index)),
+        fontdb::Source::File(path) => {
+            if let Some(data) = font_file_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+                return Some((data, info.index));
+            }
+            let data = Arc::new(std::fs::read(path).ok()?);
+            let (shared, evicted) = font_file_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path, data);
+            drop_faces_over(&evicted);
+            Some((shared, info.index))
+        }
+    }
 }
 
 /// Parsed font faces cached by fontdb ID.
@@ -442,15 +622,7 @@ static RENDER_CJK_FALLBACK_FACE: std::sync::OnceLock<Option<Arc<CachedFace>>> = 
 #[cfg(feature = "cjk-render-fallback")]
 fn render_cjk_fallback_face() -> Option<Arc<CachedFace>> {
     RENDER_CJK_FALLBACK_FACE
-        .get_or_init(|| {
-            let bytes: &'static [u8] = crate::fonts::form_fallback::render_cjk_fallback_bytes();
-            // `CachedFace::new` takes `Arc<Vec<u8>>`. The bundled font is
-            // `'static` data baked into the binary by `include_bytes!`;
-            // copying it into a `Vec<u8>` once at first use is acceptable
-            // because it happens at most once per process. After that the
-            // `Arc<CachedFace>` is shared via the `OnceLock`. ~keep
-            CachedFace::new(Arc::new(bytes.to_vec()), 0).map(Arc::new)
-        })
+        .get_or_init(|| CachedFace::new(bundled_cjk_bytes(), 0).map(Arc::new))
         .clone()
 }
 
@@ -488,6 +660,11 @@ pub struct TextRasterizer {
     /// (#991 asked for once per font).
     warned_fonts: std::sync::Mutex<std::collections::HashSet<(String, &'static str)>>,
     type0_ink_loss: std::sync::atomic::AtomicBool,
+    /// Embedded programs parsed as Type 1 on the current page (`None` for
+    /// one that is not), so a font is parsed once per page rather than once
+    /// per text run. Holding the bytes' `Arc` keeps its address from being
+    /// reused by another font while the entry lives (#505).
+    type1_programs: std::sync::Mutex<Vec<(Arc<Vec<u8>>, Option<skrifa::Font>)>>,
 }
 
 pub(crate) struct GlyphPaint {
@@ -612,6 +789,7 @@ impl TextRasterizer {
             load_fontdb: system_fontdb,
             warned_fonts: Default::default(),
             type0_ink_loss: Default::default(),
+            type1_programs: Default::default(),
         }
     }
 
@@ -623,17 +801,36 @@ impl TextRasterizer {
             load_fontdb,
             warned_fonts: Default::default(),
             type0_ink_loss: Default::default(),
+            type1_programs: Default::default(),
         }
     }
 
     /// Forget which fonts a glyph-drop warning has named. `PageRenderer`
     /// calls this at the start of every page, making the warning
-    /// once-per-font-per-page rather than once per process.
+    /// once-per-font-per-page rather than once per process. The page's
+    /// parsed Type 1 programs go with it, which bounds that cache to a page.
     pub(crate) fn reset_page_warnings(&self) {
         self.type0_ink_loss.store(false, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut warned) = self.warned_fonts.lock() {
             warned.clear();
         }
+        if let Ok(mut programs) = self.type1_programs.lock() {
+            programs.clear();
+        }
+    }
+
+    /// The embedded program `data` parsed as a non-CID Type 1 font, or `None`
+    /// when it is another format or does not parse.
+    fn type1_program(&self, data: &Arc<Vec<u8>>) -> Option<skrifa::Font> {
+        let mut programs = self.type1_programs.lock().ok()?;
+        if let Some((_, font)) = programs.iter().find(|(held, _)| Arc::ptr_eq(held, data)) {
+            return font.clone();
+        }
+        let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::clone(data) as _;
+        let font = skrifa::Font::new(bytes, 0)
+            .filter(|font| matches!(font.kind(), Kind::Type1(program) if !program.is_cid_keyed()));
+        programs.push((Arc::clone(data), font.clone()));
+        font
     }
 
     pub(super) fn type0_ink_loss(&self) -> bool {
@@ -896,6 +1093,11 @@ impl TextRasterizer {
                     // `font_dict::wrap_cff_in_opentype` at load time. ~keep
                     tracing::trace!("Using embedded CFF PDF font with direct GID mapping");
                     Some((None, Arc::clone(embedded), 0, true))
+                } else if info.subtype != "Type0"
+                    && let Some(program) = self.type1_program(embedded)
+                {
+                    tracing::trace!("Using embedded Type 1 PDF font with glyph-name mapping");
+                    return self.paint_codes(target, text, info, &DirectFace::Type1(&program), base_transform, gs);
                 } else {
                     tracing::trace!("Embedded PDF font lacks usable cmap, falling back to system font");
                     self.load_font_data(&info.base_font)
@@ -1717,14 +1919,26 @@ impl TextRasterizer {
         base_transform: Transform,
         gs: &GraphicsState,
     ) -> Result<f32> {
+        let font_bytes = outlineable_font_bytes(font_data, index);
+        let face = OutlineFace::new(&font_bytes, index)
+            .ok_or_else(|| Error::InvalidPdf("Failed to parse embedded font".to_string()))?;
+        self.paint_codes(target, bytes, font_info, &DirectFace::Sfnt(&face), base_transform, gs)
+    }
+
+    /// Paint each character code of `bytes` from `face`'s outline for it,
+    /// advancing by the PDF's own widths.
+    fn paint_codes(
+        &self,
+        target: &mut GlyphTarget<'_>,
+        bytes: &[u8],
+        font_info: &crate::fonts::FontInfo,
+        face: &DirectFace<'_, '_>,
+        base_transform: Transform,
+        gs: &GraphicsState,
+    ) -> Result<f32> {
         let font_size = gs.font_size;
         let h_scale = gs.horizontal_scaling / 100.0;
-
-        let font_bytes = outlineable_font_bytes(font_data, index);
-        let ttf_face = OutlineFace::new(&font_bytes, index)
-            .ok_or_else(|| Error::InvalidPdf("Failed to parse embedded font".to_string()))?;
-        let units_per_em = ttf_face.units_per_em();
-        let scale = font_size / units_per_em;
+        let scale = font_size / face.units_per_em();
 
         let text_transform = Transform::from_row(
             gs.text_matrix.a,
@@ -1759,6 +1973,7 @@ impl TextRasterizer {
             //   directly (the PDF content byte is the cmap input
             //   under the font's declared encoding; ISO 32000-1
             //   §9.6.6.4).
+            // - Simple Type 1 program: by glyph name (`type1_glyph`).
             // - Default: identity mapping. ~keep
             // The content code is a CID only under an identity CMap; a predefined
             // one (UniCNS-UCS2-H, ...) maps code to CID first (§9.7.6). ~keep
@@ -1777,7 +1992,7 @@ impl TextRasterizer {
             } else if let Some(cff_map) = &font_info.cff_gid_map {
                 *cff_map.get(&(char_code as u8)).unwrap_or(&0)
             } else if font_info.cid_to_gid_map.is_none() {
-                ttf_face.cmap_byte_to_gid(char_code as u8).unwrap_or(0)
+                face.simple_glyph(font_info, char_code as u8)
             } else {
                 match &font_info.cid_to_gid_map {
                     Some(crate::fonts::CIDToGIDMap::Identity) => char_code as u16,
@@ -1808,8 +2023,9 @@ impl TextRasterizer {
             // Unicode entry (e.g. ligatures and accented chars in symbolic TrueType
             // fonts that use the Mac Roman cmap path) are not silently treated as
             // spaces and dropped from the rendered output. ~keep
-            let char_str = font_info.char_to_unicode(char_code).unwrap_or_default();
-            let char_at_pos = char_str.chars().next().unwrap_or('\0');
+            let char_at_pos = font_info.with_char_to_unicode(char_code, |mapped| {
+                mapped.and_then(|s| s.chars().next()).unwrap_or('\0')
+            });
 
             if gid == 0 && !char_at_pos.is_whitespace() {
                 dropped.record("no glyph id", char_code, u32::from(gid));
@@ -1828,7 +2044,7 @@ impl TextRasterizer {
                 let mut builder = SkiaOutlineBuilder(&mut pb);
                 // Outlined once: `outline_glyph` appends to the builder,
                 // so calling it twice would draw the glyph twice. ~keep
-                let outlined = ttf_face.outline_glyph(GlyphId::from(gid), &mut builder).is_some();
+                let outlined = face.outline_glyph(GlyphId::from(gid), &mut builder).is_some();
                 // A genuine space legitimately has no outline; reporting it as
                 // dropped would bury the real misses in false positives. ~keep
                 if !outlined && !char_at_pos.is_whitespace() {
@@ -1984,7 +2200,7 @@ impl TextRasterizer {
                 .to_unicode
                 .as_ref()
                 .and_then(|lazy| lazy.get())
-                .and_then(|cmap| cmap.get(&(cid as u32)).and_then(|s| s.chars().next()))
+                .and_then(|cmap| cmap.first_char(&(cid as u32)))
                 .filter(|c| !matches!(*c, '\u{FFFD}' | '\u{FFFE}' | '\u{FFFF}'))
                 .or_else(|| collection.cid_to_unicode(cid).and_then(char::from_u32));
             if let Some(c) = unicode {
@@ -2644,6 +2860,90 @@ mod tests {
         assert!(covered, "bundled CJK fallback must cover representative CJK glyphs");
     }
 
+    /// Faces resolved from one font file (every face of a `.ttc`) must share a
+    /// single in-memory copy of the file, not one copy per face.
+    #[test]
+    fn faces_of_one_font_file_share_one_byte_buffer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("shared.ttf");
+        std::fs::write(&path, crate::fonts::bundled::DEJAVU_SANS).expect("write font");
+        let mut db = fontdb::Database::new();
+        db.load_font_file(&path);
+        db.load_font_file(&path);
+        let ids = db.face_ids();
+        assert_eq!(ids.len(), 2);
+        let (first, _) = cached_font_bytes(ids[0], &db).expect("first face bytes");
+        let (second, _) = cached_font_bytes(ids[1], &db).expect("second face bytes");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.as_slice(), crate::fonts::bundled::DEJAVU_SANS);
+    }
+
+    /// A font file evicted past the byte budget is re-read on demand and its
+    /// parsed faces are dropped with it.
+    #[test]
+    fn font_file_cache_evicts_least_recently_used_past_budget() {
+        let font = crate::fonts::bundled::DEJAVU_SANS;
+        let mut cache = FontFileCache::new();
+        cache.budget_bytes = font.len() * 2;
+        let a = std::path::Path::new("a.ttf");
+        let b = std::path::Path::new("b.ttf");
+        let c = std::path::Path::new("c.ttf");
+        cache.insert(a, Arc::new(font.to_vec()));
+        cache.insert(b, Arc::new(font.to_vec()));
+        assert!(cache.get(a).is_some(), "touch a so b is least recently used");
+        let (_, evicted) = cache.insert(c, Arc::new(font.to_vec()));
+        assert_eq!(evicted.len(), 1);
+        assert!(cache.get(b).is_none(), "b was least recently used");
+        assert!(cache.get(a).is_some() && cache.get(c).is_some());
+        assert_eq!(cache.total_bytes, font.len() * 2);
+    }
+
+    /// A single font larger than the budget is still served.
+    #[test]
+    fn font_file_cache_keeps_oversized_entry() {
+        let mut cache = FontFileCache::new();
+        cache.budget_bytes = 1;
+        let (data, evicted) = cache.insert(std::path::Path::new("big.ttf"), Arc::new(vec![0u8; 16]));
+        assert!(evicted.is_empty());
+        assert_eq!(data.len(), 16);
+        assert!(cache.get(std::path::Path::new("big.ttf")).is_some());
+    }
+
+    /// Evicting a font file drops the parsed faces built over it and leaves
+    /// faces over other files alone. Uses a private path and buffers so the
+    /// process-wide cache is not cleared under concurrent tests.
+    #[test]
+    fn evicting_a_font_file_drops_only_its_parsed_faces() {
+        let evicted_data = Arc::new(crate::fonts::bundled::DEJAVU_SANS.to_vec());
+        let kept_data = Arc::new(crate::fonts::bundled::DEJAVU_SANS.to_vec());
+        let mut db = fontdb::Database::new();
+        db.load_font_shared(Arc::clone(&evicted_data));
+        db.load_font_shared(Arc::clone(&kept_data));
+        let (evicted_id, kept_id) = (db.face_ids()[0], db.face_ids()[1]);
+        cached_face(evicted_id, Arc::clone(&evicted_data), 0).expect("face");
+        cached_face(kept_id, Arc::clone(&kept_data), 0).expect("face");
+        drop_faces_over(&[Arc::clone(&evicted_data)]);
+        let guard = FACE_CACHE.get().expect("face cache").lock().unwrap();
+        assert!(guard.values().all(|face| !Arc::ptr_eq(&face.data, &evicted_data)));
+        assert!(guard.values().any(|face| Arc::ptr_eq(&face.data, &kept_data)));
+        drop(guard);
+        let mut cache = FontFileCache::new();
+        cache.insert(std::path::Path::new("x.ttf"), Arc::clone(&kept_data));
+        assert_eq!(cache.clear().len(), 1);
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    /// Embedded sources already own their bytes, so the cache hands back the
+    /// database's own allocation instead of copying it.
+    #[test]
+    fn embedded_face_bytes_are_shared_not_copied() {
+        let bytes = Arc::new(crate::fonts::bundled::DEJAVU_SANS.to_vec());
+        let mut db = fontdb::Database::new();
+        db.load_font_shared(Arc::clone(&bytes));
+        let (got, _) = cached_font_bytes(db.face_ids()[0], &db).expect("face bytes");
+        assert!(Arc::ptr_eq(&bytes, &got));
+    }
+
     /// The process-wide system font database must always expose a CJK-capable
     /// "Droid Sans Fallback" face when the feature is on — the guaranteed
     /// last-resort lookup key `get_cjk_fallback_cached` and `load_font_data`
@@ -2702,6 +3002,7 @@ mod tests {
             cid_vertical_metrics: None,
             cid_default_vertical_metrics: VerticalMetrics::SPEC_DEFAULT,
             cjk_substitution: None,
+            has_explicit_base_encoding: false,
             embedded_cid_map: None,
         }
     }

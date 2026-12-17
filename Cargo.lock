@@ -3574,12 +3574,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adbed896e99325bc312778bb9c9c289d795d51c12775c44dd5e4352f679c7e46"
 
 [[package]]
+name = "hayro-ccitt"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
+
+[[package]]
 name = "hayro-jbig2"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb5c7f3a4eb551c2bb7fa16e268f728d4bc2a5c9b090554b8dc0ee2503fb5840"
 dependencies = [
- "hayro-ccitt",
+ "hayro-ccitt 0.5.0",
+]
+
+[[package]]
+name = "hayro-jbig2"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6"
+dependencies = [
+ "hayro-ccitt 0.6.0",
 ]
 
 [[package]]
@@ -3590,6 +3605,12 @@ checksum = "6e5e5f2b3de970707fc22fd956d8f44211602939d5e4588603afa919cb7b3740"
 dependencies = [
  "fearless_simd",
 ]
+
+[[package]]
+name = "hayro-jpeg2000"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
 
 [[package]]
 name = "heapify"
@@ -11552,8 +11573,8 @@ dependencies = [
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "getrandom 0.4.3",
- "hayro-jbig2",
- "hayro-jpeg2000",
+ "hayro-jbig2 0.4.0",
+ "hayro-jpeg2000 0.5.0",
  "heifer",
  "hex",
  "hf-hub",
@@ -11768,6 +11789,7 @@ dependencies = [
  "aes",
  "ahash",
  "base64 0.23.1",
+ "blake3",
  "brotli",
  "byteorder",
  "bytes",
@@ -11780,8 +11802,8 @@ dependencies = [
  "fontconfig-parser",
  "getrandom 0.4.3",
  "harfrust",
- "hayro-jbig2",
- "hayro-jpeg2000",
+ "hayro-jbig2 0.5.0",
+ "hayro-jpeg2000 0.6.0",
  "hex-literal",
  "image 0.25.10",
  "jiff",

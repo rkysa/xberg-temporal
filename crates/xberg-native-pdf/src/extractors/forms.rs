@@ -6,7 +6,8 @@
 use crate::document::PdfDocument;
 use crate::error::{Error, Result};
 use crate::object::{Object, ObjectRef};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::sync::Arc;
 
 const MAX_FIELD_DEPTH: usize = 64;
 const MAX_FIELD_COUNT: usize = 100_000;
@@ -19,11 +20,72 @@ thread_local! {
     static CHOICE_OPTIONS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Where a button field's /V can be attributed when a widget omits /AS.
+enum ButtonSelection {
+    NamedAppearance {
+        value: String,
+        allow_unknown: bool,
+        members: Option<HashSet<ObjectRef>>,
+    },
+    NoInheritance,
+    IndexedWidget {
+        widget: ObjectRef,
+        value: String,
+    },
+}
+
+impl ButtonSelection {
+    fn inherited_name(&self, doc: &PdfDocument, widget: ObjectRef, appearance: Option<&Object>) -> Option<&str> {
+        match self {
+            Self::NamedAppearance {
+                value,
+                allow_unknown,
+                members,
+            } if members.as_ref().is_none_or(|kids| kids.contains(&widget)) => appearance
+                .map_or(*allow_unknown, |ap| {
+                    normal_appearance_supports(doc, ap, value) == Some(true)
+                })
+                .then_some(value.as_str()),
+            Self::IndexedWidget {
+                widget: selected,
+                value,
+            } if *selected == widget => appearance
+                .is_none_or(|ap| normal_appearance_supports(doc, ap, value) != Some(false))
+                .then_some(value.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// A normal appearance stream does not enumerate states. Only a state dictionary
+/// can tell us whether this widget supports the named value.
+fn normal_appearance_supports(doc: &PdfDocument, appearance: &Object, value: &str) -> Option<bool> {
+    let resolved_ap = appearance.as_reference().and_then(|r| doc.load_object_shared(r).ok());
+    let Some(normal) = resolved_ap
+        .as_deref()
+        .unwrap_or(appearance)
+        .as_dict()
+        .and_then(|ap| ap.get("N"))
+    else {
+        return Some(false);
+    };
+    let resolved_normal = normal.as_reference().and_then(|r| doc.load_object_shared(r).ok());
+    match resolved_normal.as_deref().unwrap_or(normal) {
+        Object::Stream { .. } => None,
+        Object::Dictionary(states) => Some(states.get(value).is_some_and(|state| {
+            let stream = state.as_reference().and_then(|r| doc.load_object_shared(r).ok());
+            matches!(stream.as_deref().unwrap_or(state), Object::Stream { .. })
+        })),
+        _ => Some(false),
+    }
+}
+
 /// Traversal state shared across one AcroForm field-tree walk. ~keep
 #[derive(Default)]
-struct FieldWalk {
+struct FieldWalk<'a> {
     visited: HashSet<ObjectRef>,
     visited_fields: usize,
+    visible_fields: Option<&'a HashMap<ObjectRef, HashSet<String>>>,
     /// Keep choice values as export values (what FDF/XFDF `/V` must carry) instead of display text.
     export_values: bool,
 }
@@ -246,6 +308,19 @@ impl FormExtractor {
         }
     }
 
+    fn resolve_button_state(doc: &PdfDocument, state: &Object) -> Result<Object> {
+        let resolved = Self::resolve_object(doc, state)?;
+        // The PDF reader represents missing references as null. Only a real null
+        // appearance state can be treated like an omitted one.
+        if matches!(resolved, Object::Null)
+            && let Some(reference) = state.as_reference()
+            && !doc.has_live_reference(reference)
+        {
+            return Err(Error::ObjectNotFound(reference.id, reference.generation));
+        }
+        Ok(resolved)
+    }
+
     /// Decode a PDF string that may be UTF-16BE (with BOM) or PDFDocEncoding.
     ///
     /// Per ISO 32000-1:2008, Section 7.9.2.2 - Text String Type:
@@ -307,15 +382,230 @@ impl FormExtractor {
     /// ```
     #[tracing::instrument(name = "pdf.extract_fields", skip_all)]
     pub fn extract_fields(doc: &PdfDocument) -> Result<Vec<FormField>> {
-        let result = Self::extract_fields_impl(doc, false);
+        let result = Self::extract_fields_impl(doc, false, None);
         if let Err(error) = &result {
             crate::error::trace_failure("extract_form_fields", error);
         }
         result
     }
 
-    fn extract_fields_impl(doc: &PdfDocument, export_values: bool) -> Result<Vec<FormField>> {
-        let catalog = doc.catalog()?;
+    /// Extract AcroForm fields associated with widgets on visible pages.
+    pub fn extract_visible_page_fields(doc: &PdfDocument) -> Result<Vec<FormField>> {
+        if doc
+            .catalog_shared()?
+            .as_dict()
+            .is_some_and(|dict| !dict.contains_key("AcroForm"))
+        {
+            return Ok(Vec::new());
+        }
+        let mut visible_fields = HashMap::<ObjectRef, HashSet<String>>::new();
+        let mut button_selections = HashMap::new();
+        for index in 0..doc.page_count()? {
+            let Ok(page) = doc.get_page_shared(index) else {
+                continue;
+            };
+            let Some(annotations) = page.as_dict().and_then(|dict| dict.get("Annots")) else {
+                continue;
+            };
+            let Ok(annotations) = doc.resolve_borrowed(annotations) else {
+                continue;
+            };
+            let Some(annotations) = annotations.as_array() else {
+                continue;
+            };
+            for annotation in annotations {
+                let Some(reference) = annotation.as_reference() else {
+                    continue;
+                };
+                let Ok(widget) = doc.load_object_shared(reference) else {
+                    continue;
+                };
+                let Some(dict) = widget.as_dict() else { continue };
+                if !dict
+                    .get("Subtype")
+                    .and_then(|subtype| doc.resolve_borrowed(subtype).ok())
+                    .is_some_and(|subtype| subtype.as_name() == Some("Widget"))
+                {
+                    continue;
+                }
+                // A missing or null /AS allows inheritance. An unreadable /AS does not.
+                let appearance = dict
+                    .get("AS")
+                    .and_then(|state| match Self::resolve_button_state(doc, state) {
+                        Ok(Object::Null) => None,
+                        resolved => Some(resolved),
+                    });
+                let parent = dict.get("Parent").and_then(Object::as_reference);
+                let selected = match appearance {
+                    Some(Ok(Object::Name(name))) if name != "Off" => Some(name),
+                    None => {
+                        // A merged field/widget may override its parent's /V.
+                        let field = if dict.contains_key("V") {
+                            Some(reference)
+                        } else {
+                            parent
+                        };
+                        field.and_then(|field| {
+                            button_selections
+                                .entry(field)
+                                .or_insert_with(|| Self::button_selection(doc, field))
+                                .inherited_name(doc, reference, dict.get("AP"))
+                                .map(str::to_owned)
+                        })
+                    }
+                    _ => None,
+                };
+                Self::record_visible_button_state(doc, &mut visible_fields, reference, parent, selected);
+            }
+        }
+        Self::extract_fields_impl(doc, false, Some(&visible_fields))
+    }
+
+    fn record_visible_button_state(
+        doc: &PdfDocument,
+        visible_fields: &mut HashMap<ObjectRef, HashSet<String>>,
+        reference: ObjectRef,
+        mut parent: Option<ObjectRef>,
+        selected: Option<String>,
+    ) {
+        let states = visible_fields.entry(reference).or_default();
+        states.extend(selected.iter().cloned());
+        for _ in 0..MAX_PARENT_DEPTH {
+            let Some(reference) = parent else { break };
+            match visible_fields.entry(reference) {
+                Entry::Vacant(entry) => {
+                    entry.insert(selected.iter().cloned().collect());
+                }
+                Entry::Occupied(mut entry) => {
+                    if selected
+                        .as_ref()
+                        .is_none_or(|name| !entry.get_mut().insert(name.clone()))
+                    {
+                        break;
+                    }
+                }
+            }
+            let Ok(field) = doc.load_object_shared(reference) else {
+                break;
+            };
+            parent = field
+                .as_dict()
+                .and_then(|dict| dict.get("Parent"))
+                .and_then(Object::as_reference);
+        }
+    }
+
+    fn button_selection(doc: &PdfDocument, group: ObjectRef) -> ButtonSelection {
+        let Ok(field) = doc.load_object_shared(group) else {
+            return ButtonSelection::NoInheritance;
+        };
+        let Some(dict) = field.as_dict() else {
+            return ButtonSelection::NoInheritance;
+        };
+        let flags = Self::field_dict_integer(doc, dict, "Ff").unwrap_or_default();
+        if flags & field_flags::PUSH_BUTTON != 0
+            || !Self::inherited_attr(doc, dict, "FT").is_some_and(|ft| ft.as_name() == Some("Btn"))
+        {
+            return ButtonSelection::NoInheritance;
+        }
+        let Some(value) = Self::inherited_attr(doc, dict, "V").and_then(|value| value.as_name().map(str::to_string))
+        else {
+            return ButtonSelection::NoInheritance;
+        };
+        // /Off is not a selected name.
+        if value == "Off" {
+            return ButtonSelection::NoInheritance;
+        }
+        let kids = match dict.get("Kids").map(|kids| doc.resolve_borrowed(kids)) {
+            Some(Ok(kids)) if kids.as_array().is_some() => Some(kids),
+            None => None,
+            _ => return ButtonSelection::NoInheritance,
+        };
+        let kids: &[Object] = kids
+            .as_ref()
+            .and_then(|kids| kids.as_array())
+            .map_or(&[], Vec::as_slice);
+        // With /Opt, a numeric on-state identifies the corresponding widget in /Kids.
+        let digits = value.strip_prefix(['+', '-']).unwrap_or(&value);
+        if !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+            && let Some(options) = Self::lookup_inherited_attr(doc, dict, "Opt")
+        {
+            let Some(options) = options.as_ref().ok().and_then(|options| options.as_array()) else {
+                return ButtonSelection::NoInheritance;
+            };
+            let Some(widget) = value
+                .parse::<usize>()
+                .ok()
+                .filter(|&index| index < options.len())
+                .and_then(|index| kids.get(index))
+                .and_then(Object::as_reference)
+            else {
+                return ButtonSelection::NoInheritance;
+            };
+            return ButtonSelection::IndexedWidget { widget, value };
+        }
+        if !dict.contains_key("Kids") {
+            return ButtonSelection::NamedAppearance {
+                value,
+                allow_unknown: true,
+                members: None,
+            };
+        }
+        Self::named_button_selection(doc, kids, value, flags)
+    }
+
+    fn named_button_selection(doc: &PdfDocument, kids: &[Object], value: String, flags: u32) -> ButtonSelection {
+        let exclusive = flags & field_flags::RADIO != 0 && flags & field_flags::RADIOS_IN_UNISON == 0;
+        let mut matching_sibling = false;
+        let mut candidates = HashSet::new();
+        for kid in kids {
+            let Some(reference) = kid.as_reference() else {
+                return ButtonSelection::NoInheritance;
+            };
+            let Ok(widget) = doc.load_object_shared(reference) else {
+                return ButtonSelection::NoInheritance;
+            };
+            let Some(dict) = widget.as_dict() else {
+                return ButtonSelection::NoInheritance;
+            };
+            match dict.get("AS").map(|state| Self::resolve_button_state(doc, state)) {
+                Some(Ok(Object::Name(name))) => {
+                    if name == value {
+                        if exclusive {
+                            return ButtonSelection::NoInheritance;
+                        }
+                        matching_sibling = true;
+                    }
+                }
+                None | Some(Ok(Object::Null)) => {
+                    if !exclusive
+                        || dict
+                            .get("AP")
+                            .is_none_or(|ap| normal_appearance_supports(doc, ap, &value) == Some(true))
+                    {
+                        candidates.insert(reference);
+                        if exclusive && candidates.len() > 1 {
+                            return ButtonSelection::NoInheritance;
+                        }
+                    }
+                }
+                _ => return ButtonSelection::NoInheritance,
+            }
+        }
+        ButtonSelection::NamedAppearance {
+            value,
+            allow_unknown: !matching_sibling,
+            members: Some(candidates),
+        }
+    }
+
+    fn extract_fields_impl(
+        doc: &PdfDocument,
+        export_values: bool,
+        visible_fields: Option<&HashMap<ObjectRef, HashSet<String>>>,
+    ) -> Result<Vec<FormField>> {
+        let catalog = doc.catalog_shared()?;
         let catalog_dict = catalog
             .as_dict()
             .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?;
@@ -327,7 +617,7 @@ impl FormExtractor {
             }
         };
 
-        let acroform = Self::resolve_object(doc, acroform_ref)?;
+        let acroform = doc.resolve_borrowed(acroform_ref)?;
         let acroform_dict = acroform
             .as_dict()
             .ok_or_else(|| Error::InvalidPdf("AcroForm is not a dictionary".to_string()))?;
@@ -339,7 +629,7 @@ impl FormExtractor {
             }
         };
 
-        let fields_obj = Self::resolve_object(doc, fields_ref)?;
+        let fields_obj = doc.resolve_borrowed(fields_ref)?;
         let fields_array = fields_obj
             .as_array()
             .ok_or_else(|| Error::InvalidPdf("AcroForm /Fields is not an array".to_string()))?;
@@ -347,6 +637,7 @@ impl FormExtractor {
         let mut result = Vec::new();
         let mut walk = FieldWalk {
             export_values,
+            visible_fields,
             ..FieldWalk::default()
         };
         for field_ref in fields_array {
@@ -377,10 +668,15 @@ impl FormExtractor {
         field_ref: &Object,
         parent_name: &str,
         depth: usize,
-        walk: &mut FieldWalk,
+        walk: &mut FieldWalk<'_>,
         result: &mut Vec<FormField>,
     ) -> Result<()> {
         let object_ref = field_ref.as_reference();
+        if let Some(visible_fields) = walk.visible_fields
+            && object_ref.is_none_or(|reference| !visible_fields.contains_key(&reference))
+        {
+            return Ok(());
+        }
         if depth > MAX_FIELD_DEPTH || walk.visited_fields >= MAX_FIELD_COUNT {
             return Ok(());
         }
@@ -391,7 +687,7 @@ impl FormExtractor {
         }
         walk.visited_fields += 1;
 
-        let field = Self::resolve_object(doc, field_ref)?;
+        let field = doc.resolve_borrowed(field_ref)?;
         let field_dict = match field.as_dict() {
             Some(d) => d,
             None => return Ok(()),
@@ -419,7 +715,19 @@ impl FormExtractor {
             return Ok(());
         }
 
-        let attrs = Self::extract_field_attributes(doc, field_dict, &field_type, !walk.export_values);
+        let mut attrs = Self::extract_field_attributes(doc, field_dict, &field_type, !walk.export_values);
+        // A merged widget/field with its own value is already scoped by its
+        // annotation. Shared buttons may select /V explicitly or inherit it.
+        if field_type == FieldType::Button
+            && (field_dict.contains_key("Kids") || !field_dict.contains_key("V"))
+            && let Some(states) = walk.visible_fields.and_then(|fields| fields.get(&object_ref?))
+            && let Some(value) = Self::inherited_attr(doc, field_dict, "V")
+            && let Some(name) = value.as_name()
+            && name != "Off"
+            && !states.contains(name)
+        {
+            attrs.value = FieldValue::None;
+        }
 
         let form_field = FormField {
             name: partial_name,
@@ -452,7 +760,7 @@ impl FormExtractor {
     ) -> (String, String) {
         let partial_name = field_dict
             .get("T")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
             .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes))
             .unwrap_or_default();
@@ -482,13 +790,13 @@ impl FormExtractor {
         field_dict: &std::collections::HashMap<String, Object>,
         full_name: &str,
         depth: usize,
-        walk: &mut FieldWalk,
+        walk: &mut FieldWalk<'_>,
         result: &mut Vec<FormField>,
     ) -> Result<bool> {
         let Some(kids_ref) = field_dict.get("Kids") else {
             return Ok(false);
         };
-        let kids = Self::resolve_object(doc, kids_ref)?;
+        let kids = doc.resolve_borrowed(kids_ref)?;
         let Some(kids_array) = kids.as_array() else {
             return Ok(false);
         };
@@ -506,9 +814,26 @@ impl FormExtractor {
         doc: &PdfDocument,
         field_dict: &std::collections::HashMap<String, Object>,
         key: &str,
-    ) -> Option<Object> {
+    ) -> Option<Arc<Object>> {
+        Self::lookup_inherited_attr(doc, field_dict, key)?.ok()
+    }
+
+    /// Shares a cached indirect attribute, such as an `/Opt` array many fields point at.
+    fn resolve_shared(doc: &PdfDocument, obj: &Object) -> Result<Arc<Object>> {
+        match obj.as_reference() {
+            Some(reference) => doc.load_object_shared(reference),
+            None => Ok(Arc::new(obj.clone())),
+        }
+    }
+
+    // Preserve a present but unreadable attribute for callers that must reject it.
+    fn lookup_inherited_attr(
+        doc: &PdfDocument,
+        field_dict: &std::collections::HashMap<String, Object>,
+        key: &str,
+    ) -> Option<Result<Arc<Object>>> {
         if let Some(value) = field_dict.get(key) {
-            return Self::resolve_object(doc, value).ok();
+            return Some(Self::resolve_shared(doc, value));
         }
         let mut seen = HashSet::new();
         let mut parent = field_dict.get("Parent").cloned();
@@ -521,11 +846,11 @@ impl FormExtractor {
                     }
                     doc.load_object_shared(r).ok()?
                 }
-                None => std::sync::Arc::new(parent_obj),
+                None => Arc::new(parent_obj),
             };
             let dict = resolved.as_dict()?;
             if let Some(value) = dict.get(key) {
-                return Self::resolve_object(doc, value).ok();
+                return Some(Self::resolve_shared(doc, value));
             }
             parent = dict.get("Parent").cloned();
         }
@@ -539,24 +864,26 @@ impl FormExtractor {
         field_dict: &std::collections::HashMap<String, Object>,
         value: FieldValue,
     ) -> FieldValue {
-        let Some(Object::Array(opts)) = Self::inherited_attr(doc, field_dict, "Opt") else {
+        let options = Self::inherited_attr(doc, field_dict, "Opt");
+        let Some(opts) = options.as_deref().and_then(Object::as_array) else {
             return value;
         };
         let mut displays: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for opt in &opts {
+        for opt in opts {
             #[cfg(test)]
             CHOICE_OPTIONS_READ.set(CHOICE_OPTIONS_READ.get() + 1);
-            let pair = Self::resolve_object(doc, opt)
+            let pair = doc
+                .resolve_borrowed(opt)
                 .ok()
                 .and_then(|resolved| resolved.as_array().cloned());
             let Some(pair) = pair else { continue };
             let key = pair
                 .first()
-                .and_then(|k| Self::resolve_object(doc, k).ok())
+                .and_then(|k| doc.resolve_borrowed(k).ok())
                 .and_then(|k| k.as_string().and_then(Self::decode_text_string));
             let shown = pair
                 .get(1)
-                .and_then(|v| Self::resolve_object(doc, v).ok())
+                .and_then(|v| doc.resolve_borrowed(v).ok())
                 .and_then(|v| v.as_string().and_then(Self::decode_text_string));
             if let (Some(key), Some(shown)) = (key, shown) {
                 displays.entry(key).or_insert(shown);
@@ -594,7 +921,7 @@ impl FormExtractor {
 
         let tooltip = field_dict
             .get("TU")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
             .and_then(|obj| obj.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
@@ -614,12 +941,12 @@ impl FormExtractor {
 
         let border_style = field_dict
             .get("BS")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
             .and_then(|obj| Self::parse_border_style(&obj));
 
         let appearance_chars = field_dict
             .get("MK")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
             .and_then(|obj| Self::parse_appearance_characteristics(doc, &obj));
 
         FieldAttributes {
@@ -644,7 +971,7 @@ impl FormExtractor {
     ) -> Option<[f64; 4]> {
         let arr = field_dict
             .get("Rect")
-            .and_then(|obj| Self::resolve_object(doc, obj).ok())
+            .and_then(|obj| doc.resolve_borrowed(obj).ok())
             .and_then(|obj| obj.as_array().cloned())?;
         if arr.len() != 4 {
             return None;
@@ -668,7 +995,7 @@ impl FormExtractor {
         field_dict: &std::collections::HashMap<String, Object>,
         key: &str,
     ) -> Option<u32> {
-        Self::inherited_attr(doc, field_dict, key).and_then(|obj| match obj {
+        Self::inherited_attr(doc, field_dict, key).and_then(|obj| match *obj {
             Object::Integer(i) => Some(i as u32),
             _ => None,
         })
@@ -792,31 +1119,31 @@ impl FormExtractor {
 
         let background_color = dict
             .get("BG")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_array().cloned())
             .and_then(|arr| parse_color(&arr));
 
         let border_color = dict
             .get("BC")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_array().cloned())
             .and_then(|arr| parse_color(&arr));
 
         let caption = dict
             .get("CA")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
         let rollover_caption = dict
             .get("RC")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
         let alternate_caption = dict
             .get("AC")
-            .and_then(|o| Self::resolve_object(doc, o).ok())
+            .and_then(|o| doc.resolve_borrowed(o).ok())
             .and_then(|o| o.as_string().map(|s| s.to_vec()))
             .and_then(|bytes| Self::decode_text_string(&bytes));
 
@@ -854,7 +1181,7 @@ impl FormExtractor {
     /// FormExtractor::export_fdf(&mut doc, "form_data.fdf")?;
     /// ```
     pub fn export_fdf(doc: &PdfDocument, output_path: impl AsRef<std::path::Path>) -> Result<()> {
-        let fields = Self::extract_fields_impl(doc, true)?;
+        let fields = Self::extract_fields_impl(doc, true, None)?;
         let writer = crate::fdf::FdfWriter::from_fields(fields);
         writer.write_to_file(output_path)
     }
@@ -878,7 +1205,7 @@ impl FormExtractor {
     /// FormExtractor::export_xfdf(&mut doc, "form_data.xfdf")?;
     /// ```
     pub fn export_xfdf(doc: &PdfDocument, output_path: impl AsRef<std::path::Path>) -> Result<()> {
-        let fields = Self::extract_fields_impl(doc, true)?;
+        let fields = Self::extract_fields_impl(doc, true, None)?;
         let writer = crate::fdf::XfdfWriter::from_fields(fields);
         writer.write_to_file(output_path)
     }

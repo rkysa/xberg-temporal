@@ -116,7 +116,8 @@
 /// Invalidate cached results produced before automatic formula recognition could recover on CPU (#3690). ~keep
 /// Invalidate cached PDFs whose layout tables changed with the `images` config, which sized the page raster the table model reads (#4300). ~keep
 /// Invalidate cached results whose images, requested with `pdf_options.extract_images`, were dropped after OCR of the embedded images (#4348). ~keep
-pub(crate) const CACHE_SCHEMA_VERSION: u32 = 30;
+/// Invalidate cached PDFs for Tier 2 upstream sync (xberg-native-pdf 870ae927cc, Separation/DeviceN tints, soft-mask alpha #4402, shared VLM page budget #3779). ~keep
+pub(crate) const CACHE_SCHEMA_VERSION: u32 = 31;
 
 /// Number of hex characters in the cache version tag.
 const VERSION_TAG_HEX_LEN: usize = 8;

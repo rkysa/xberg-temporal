@@ -1609,6 +1609,8 @@ model = "openai/gpt-4o-mini"
 </TabItem>
 </Tabs>
 
+With layout detection on, any `vlm_fallback` other than `disabled` also sends the picture, table and unclassified layout regions of a PDF page read from its text layer to `vlm_config`, with xberg's own region prompts. Setting `layout.vlm_regions` (`VlmRegionConfig`) replaces that selection: it sends table regions with the model's task prompt (`table_prompt`, default `Table Recognition:`), and picture regions with `figures = true` with xberg's figure prompt, whatever `vlm_fallback` says, and `vlm_fallback` then selects no region of its own, so unclassified regions are no longer sent. Either way, a document's region requests go as one batch with at most `vlm_config.max_concurrency` in flight, one at a time when it is unset.
+
 ### OCR Elements and Word-Level Bounding Boxes
 
 OCR elements are opt-in. Unless `include_elements` is `true`, `ocr_elements` is not set, even when OCR ran and `content` holds the text. For word elements, also set `min_level` to `word`. In Node and TypeScript, set `ocr.elementConfig.includeElements` and `ocr.elementConfig.minLevel`, and read `results[0].ocrElements`.
@@ -1775,6 +1777,8 @@ can change a recognized comma or period. These switches leave Tesseract, scan ro
 ### PaddleOCR-VL 1.6 (candle backend)
 
 The `candle-paddleocr-vl` backend now defaults to PaddleOCR-VL 1.6 (SigLIP vision encoder + Ernie-4.5 text decoder), auto-downloading `xberg-io/paddleocr-vl-1.6` — a checksum-pinned mirror of `PaddlePaddle/PaddleOCR-VL-1.6` — on first use. It runs one of four tasks via `backend_options.task`: `ocr` (default), `table`, `formula`, or `chart`. See [Candle PaddleOCR-VL](#candle-paddleocr-vl) above for installation and usage.
+
+To use PaddleOCR-VL 1.8 instead, set `backend_options.model_id` to `PaddlePaddle/PaddleOCR-VL-1.8`. The revision is pinned and every file is checksum-verified, so no `hf_revision` is needed.
 
 ## PaddleOCR Script Families
 

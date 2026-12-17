@@ -8,13 +8,17 @@
 //! or within [`KEYWORD_WINDOW`] bytes after it on the same line. The national
 //! categories are opt-in and never part of the default category set.
 
+pub(crate) mod at;
+pub(crate) mod be;
 mod context;
 pub(crate) mod de;
 pub(crate) mod es;
+pub(crate) mod fi;
 pub(crate) mod fr;
 pub(crate) mod it;
 pub(crate) mod nl;
 pub(crate) mod pl;
+pub(crate) mod se;
 pub(crate) mod validate;
 
 use super::BorrowedMatch;
@@ -68,6 +72,10 @@ static REGISTRY: &[&[Detector]] = &[
     &it::DETECTORS,
     &nl::DETECTORS,
     &pl::DETECTORS,
+    &at::DETECTORS,
+    &be::DETECTORS,
+    &fi::DETECTORS,
+    &se::DETECTORS,
 ];
 
 /// Every detector with its registry position.
@@ -350,6 +358,9 @@ mod tests {
 
     #[test]
     fn supported_countries_lists_every_country_with_detectors() {
-        assert_eq!(supported_countries(), vec!["DE", "ES", "FR", "IT", "NL", "PL"]);
+        assert_eq!(
+            supported_countries(),
+            vec!["AT", "BE", "DE", "ES", "FI", "FR", "IT", "NL", "PL", "SE"]
+        );
     }
 }

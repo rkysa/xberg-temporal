@@ -1,4 +1,6 @@
 use super::*;
+#[path = "image_budget_tests/devicen.rs"]
+mod devicen;
 #[path = "image_budget_tests/guards.rs"]
 mod guards;
 #[path = "image_budget_tests/in_place.rs"]
@@ -7,6 +9,8 @@ mod in_place;
 mod native;
 #[path = "image_budget_tests/resize.rs"]
 mod resize;
+#[path = "image_budget_tests/separation.rs"]
+mod separation;
 #[path = "image_budget_tests/source.rs"]
 mod source;
 
@@ -548,4 +552,43 @@ fn a_frame_the_decoder_would_scale_differently_is_never_admitted_at_that_scale()
         "a refusal must be the budget refusal, not a decode error"
     );
     assert_eq!(image_budget::decode_reduced_jpeg(&encoded, 8).unwrap().height(), 512);
+}
+
+#[test]
+fn a_kept_soft_mask_plane_is_released_before_an_image_decode_is_admitted() {
+    let mask = stream_entry("0.8 g 0 0 32 32 re f");
+    let objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 32 32] /Contents 4 0 R /Resources << /XObject << /Im0 5 0 R >> \
+          /ExtGState << /SM << /SMask << /S /Luminosity /G 6 0 R >> >> >> >> >>"
+            .to_vec(),
+        source::stream("", b"q /SM gs 1 0 0 rg 0 0 10 10 re f Q q 32 0 0 32 0 0 cm /Im0 Do Q"),
+        source::stream(
+            "/Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+            &source::jpeg(32),
+        ),
+        mask,
+    ];
+    let document = source::from_objects(&objects);
+    let render = |cache_off: bool| {
+        let mut renderer = renderer();
+        renderer.smask_cache_refused = cache_off;
+        let mut dpi = 72;
+        let (image, _) = renderer
+            .render_page_at_dpi(0, &document, budget().as_ref(), &mut dpi)
+            .expect("page renders");
+        (image.data, renderer.knockout_resources.plane_bytes())
+    };
+    let (cached, plane) = render(false);
+    let (uncached, _) = render(true);
+    assert_eq!(plane, 0, "the plane is gone once an image is admitted");
+    assert_eq!(cached, uncached, "the cache does not change the admitted render");
+}
+
+fn stream_entry(content: &str) -> Vec<u8> {
+    source::stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 32 32] /Resources << >>",
+        content.as_bytes(),
+    )
 }

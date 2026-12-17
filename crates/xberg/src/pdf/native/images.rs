@@ -10,12 +10,14 @@ mod decode_skip_tests;
 mod fallback_budget_tests;
 #[cfg(test)]
 mod parallel_tests;
+mod soft_mask;
 
 use super::NativeDocument;
 use crate::cancellation::CancellationToken;
 use crate::pdf::error::{PdfError, Result};
 use bytes::Bytes;
 use image::{DynamicImage, ImageFormat};
+use soft_mask::decode_handle;
 use std::borrow::Cow;
 use std::io::Cursor;
 
@@ -71,17 +73,24 @@ fn capped_outcomes_from_page_handles(
         ))
     })?;
     let mut outcomes = Vec::new();
-    for handle in handles.into_iter().take(limit) {
-        match handle.decode() {
-            Ok(img) => {
-                let alt_text = page_alt_texts
-                    .and_then(|alts| alts.get(outcomes.len()))
-                    .and_then(|alt| alt.clone());
-                outcomes.push(image_outcome_from_decoded(img, page_number, alt_text));
-            }
-            Err(error) => {
-                tracing::debug!(page = page_idx, "image decompression failed: {error}");
-            }
+    let mut attempted = 0;
+    let mut soft_mask_applied = false;
+    for handle in handles {
+        if soft_mask_applied && handle.is_soft_mask() {
+            continue;
+        }
+        if attempted == limit {
+            break;
+        }
+        attempted += 1;
+        // A /Mask entry sits between an image and its /SMask entry, so it keeps the flag.
+        soft_mask_applied &= handle.is_mask();
+        let alt_text = page_alt_texts
+            .and_then(|alts| alts.get(outcomes.len()))
+            .and_then(|alt| alt.clone());
+        if let Some(decoded) = decode_handle(&handle, page_idx, page_number, alt_text) {
+            soft_mask_applied |= decoded.soft_mask_applied;
+            outcomes.push(decoded.outcome);
         }
     }
 
@@ -143,11 +152,44 @@ fn raw_pixels_to_png(
             DynamicImage::ImageRgb8(buf)
         }
     };
+    dynamic_to_png(&dynamic)
+}
+
+fn dynamic_to_png(image: &DynamicImage) -> Result<Bytes> {
     let mut png_bytes = Vec::new();
-    dynamic
+    image
         .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
         .map_err(|e| PdfError::ExtractionFailed(format!("PNG re-encode of raw PDF image failed: {e}")))?;
     Ok(Bytes::from(png_bytes))
+}
+
+/// A decoded image as the bytes it is handed on as.
+enum EncodedImage {
+    /// The image's own JPEG stream, passed through.
+    Jpeg(Bytes),
+    /// The image's pixels re-encoded as PNG.
+    Png(Bytes),
+}
+
+/// Encode a decoded image: a JPEG passes through and raw pixels become PNG. A `/Separation` or
+/// `/DeviceN` image stores tints, where 0 is no ink, in its JPEG and raw samples alike, so neither
+/// reads the right way round on its own; it is re-encoded from the pixels its tint transform
+/// paints (#3972, #3975).
+fn encode_decoded_image(image: xberg_native_pdf::extractors::PdfImage) -> Result<EncodedImage> {
+    if image.paints_through_tints() {
+        return image
+            .to_png_bytes()
+            .map(|png| EncodedImage::Png(Bytes::from(png)))
+            .map_err(|e| PdfError::ExtractionFailed(format!("PNG re-encode of tinted PDF image failed: {e}")));
+    }
+    match (image.width(), image.height(), image.into_data()) {
+        (_, _, xberg_native_pdf::extractors::ImageData::Jpeg(jpeg_bytes)) => {
+            Ok(EncodedImage::Jpeg(owned_bytes(jpeg_bytes)))
+        }
+        (width, height, xberg_native_pdf::extractors::ImageData::Raw { pixels, format }) => {
+            raw_pixels_to_png(width, height, &format, pixels).map(EncodedImage::Png)
+        }
+    }
 }
 
 /// Return the pixel buffer only if it holds exactly `w × h × channels` bytes.
@@ -273,6 +315,10 @@ pub(crate) fn page_ocr_fallback_image_bytes_with_limits(
     let mut remaining = limits.max_content_size;
     let mut images = Vec::new();
     for handle in handles {
+        // A Separation or DeviceN codestream holds tints, which read as the image's negative. ~keep
+        if handle.paints_through_tints() {
+            continue;
+        }
         let (format, recovery) = match handle.filter_chain.as_slice() {
             [PdfFilter::DCTDecode] => ("jpeg", XObjectRecovery::EmbeddedJpeg),
             [PdfFilter::JPXDecode] => ("jpeg2000", XObjectRecovery::RawCompressedStream),
@@ -391,36 +437,33 @@ pub(crate) fn page_ocr_fallback_image_bytes(
             continue;
         }
         match handle.decode() {
-            Ok(img) => match (img.width(), img.height(), img.into_data()) {
-                (_, _, xberg_native_pdf::extractors::ImageData::Jpeg(jpeg_bytes)) => out.push(PageFallbackImage {
-                    bytes: owned_bytes(jpeg_bytes),
+            Ok(img) => match encode_decoded_image(img) {
+                Ok(EncodedImage::Jpeg(bytes)) => out.push(PageFallbackImage {
+                    bytes,
                     format: "jpeg",
                     recovery: XObjectRecovery::EmbeddedJpeg,
                     paint_order: handle.paint_order,
                     source_dpi: None,
                 }),
-                (width, height, xberg_native_pdf::extractors::ImageData::Raw { pixels, format }) => {
-                    match raw_pixels_to_png(width, height, &format, pixels) {
-                        Ok(bytes) => out.push(PageFallbackImage {
-                            bytes,
-                            format: "png",
-                            recovery: XObjectRecovery::ReencodedPixels,
-                            paint_order: handle.paint_order,
-                            source_dpi: None,
-                        }),
-                        Err(error) => {
-                            recovery_complete = false;
-                            tracing::debug!(page = page_idx, "force_ocr fallback: raw re-encode failed: {error}");
-                        }
-                    }
+                Ok(EncodedImage::Png(bytes)) => out.push(PageFallbackImage {
+                    bytes,
+                    format: "png",
+                    recovery: XObjectRecovery::ReencodedPixels,
+                    paint_order: handle.paint_order,
+                    source_dpi: None,
+                }),
+                Err(error) => {
+                    recovery_complete = false;
+                    tracing::debug!(page = page_idx, "force_ocr fallback: raw re-encode failed: {error}");
                 }
             },
             Err(decode_err) => {
                 single_enumerated_xobject_failed = handles.len() == 1 && !handle.is_inline;
+                // A Separation or DeviceN codestream holds tints, which read as the image's negative. ~keep
                 let passthrough = matches!(
                     handle.filter_chain.last(),
                     Some(xberg_native_pdf::PdfFilter::DCTDecode) | Some(xberg_native_pdf::PdfFilter::JPXDecode)
-                );
+                ) && !handle.paints_through_tints();
                 if passthrough {
                     match recover_raw_jpeg_or_jp2(handle, page_idx) {
                         Ok(image) => out.extend(image),
@@ -435,7 +478,7 @@ pub(crate) fn page_ocr_fallback_image_bytes(
                 } else {
                     tracing::debug!(
                         page = page_idx,
-                        "force_ocr fallback: undecodable image, non-JPEG codec: {decode_err}"
+                        "force_ocr fallback: undecodable image without a pass-through codestream: {decode_err}"
                     );
                 }
             }
@@ -544,7 +587,7 @@ fn skipped_image_outcome(
         height: Some(handle.height),
         colorspace: Some(format!("{:?}", handle.color_space)),
         bits_per_component: Some(handle.bits_per_component as u32),
-        is_mask: false,
+        is_mask: handle.is_mask(),
         description: alt_text,
         ocr_result: None,
         bounding_box: Some(crate::types::BoundingBox {
@@ -569,11 +612,12 @@ fn skipped_image_outcome(
 /// uncapped extraction paths so the conversion logic exists once.
 fn image_outcome_from_decoded(
     native_img: xberg_native_pdf::extractors::PdfImage,
+    soft_mask: Option<xberg_native_pdf::SoftMaskedImage>,
     page_number: u32,
     alt_text: Option<String>,
 ) -> PageImageOutcome {
-    let width = native_img.width();
-    let height = native_img.height();
+    let mut width = native_img.width();
+    let mut height = native_img.height();
     let colorspace = format!("{:?}", native_img.color_space());
     let bits_per_component = native_img.bits_per_component() as u32;
     let bounding_box = native_img.bbox().map(|r| crate::types::BoundingBox {
@@ -582,16 +626,19 @@ fn image_outcome_from_decoded(
         x1: (r.x + r.width) as f64,
         y1: (r.y + r.height) as f64,
     });
-    let (data, format) = match native_img.into_data() {
-        xberg_native_pdf::extractors::ImageData::Jpeg(jpeg_bytes) => {
-            let data_bytes = owned_bytes(jpeg_bytes);
+    let encoded = match soft_mask {
+        Some(xberg_native_pdf::SoftMaskedImage::Composited(composited)) => {
+            (width, height) = (composited.width(), composited.height());
+            EncodedImage::Png(dynamic_to_png(&composited)?)
+        }
+        Some(xberg_native_pdf::SoftMaskedImage::Opaque) | None => encode_decoded_image(native_img)?,
+    };
+    let (data, format) = match encoded {
+        EncodedImage::Jpeg(data_bytes) => {
             let actual_format = detect_image_format_from_bytes(data_bytes.as_ref());
             (data_bytes, Cow::Borrowed(actual_format))
         }
-        xberg_native_pdf::extractors::ImageData::Raw { pixels, format } => {
-            let bytes = raw_pixels_to_png(width, height, &format, pixels)?;
-            (bytes, Cow::Borrowed("png"))
-        }
+        EncodedImage::Png(bytes) => (bytes, Cow::Borrowed("png")),
     };
 
     Ok(crate::types::ExtractedImage {
@@ -628,6 +675,7 @@ fn image_outcome_from_decoded(
 /// # Arguments
 ///
 /// * `doc` - Mutable reference to the native document
+/// * `truncated` - Whether the extraction omitted pages from the end of the PDF
 /// * `max_images_per_page` - Optional limit on images per page
 /// * `cancel_token` - Optional cancellation token checked between pages
 ///
@@ -799,9 +847,10 @@ fn extract_page_images(
     }
 }
 
-/// The existing eager/capped path: decode every handle up to `limit`, falling back to the eager
-/// extractor when the handle-based pass comes back empty. Unchanged behavior from before
-/// GH#1732's decode-skip fast path, which applies only to [`outcomes_from_uncapped_page`].
+/// The capped path: decode every handle up to `limit`, falling back to the eager extractor only
+/// when handle enumeration fails. An empty result is final: the handle walk and the eager walk
+/// traverse the same page, so the eager pass would only repeat the work. GH#1732's decode-skip
+/// fast path applies only to [`outcomes_from_uncapped_page`].
 fn outcomes_from_capped_page(
     doc: &NativeDocument,
     page_idx: usize,
@@ -809,18 +858,14 @@ fn outcomes_from_capped_page(
     page_number: u32,
     page_alt_texts: Option<&Vec<Option<String>>>,
 ) -> Vec<PageImageOutcome> {
-    let handle_outcomes = match capped_outcomes_from_page_handles(doc, page_idx, limit, page_number, page_alt_texts) {
-        Ok(outcomes) => outcomes,
+    match capped_outcomes_from_page_handles(doc, page_idx, limit, page_number, page_alt_texts) {
+        Ok(outcomes) => return outcomes,
         Err(error) => {
             tracing::debug!(
                 page = page_idx,
                 "capped image-handle extraction failed; falling back to eager extraction: {error}"
             );
-            Vec::new()
         }
-    };
-    if !handle_outcomes.is_empty() {
-        return handle_outcomes;
     }
     let native_images = match doc.doc.extract_images(page_idx) {
         Ok(imgs) => imgs.into_iter().take(limit).collect(),
@@ -853,34 +898,38 @@ fn outcomes_from_uncapped_page(
                 page = page_idx,
                 "failed to enumerate image handles; falling back to eager extraction: {error}"
             );
-            Vec::new()
+            return match doc.doc.extract_images(page_idx) {
+                Ok(imgs) => decoded_images_to_outcomes(imgs, page_number, page_alt_texts),
+                Err(e) => {
+                    tracing::debug!(page = page_idx, "xberg_native_pdf: failed to extract images: {e}");
+                    Vec::new()
+                }
+            };
         }
     };
-    if handles.is_empty() {
-        return match doc.doc.extract_images(page_idx) {
-            Ok(imgs) => decoded_images_to_outcomes(imgs, page_number, page_alt_texts),
-            Err(e) => {
-                tracing::debug!(page = page_idx, "xberg_native_pdf: failed to extract images: {e}");
-                Vec::new()
-            }
-        };
-    }
 
     let page_dimensions = ocr_skip_candidate_pages.get(&page_number).copied();
     let mut outcomes = Vec::with_capacity(handles.len());
-    for (page_image_position, handle) in handles.iter().enumerate() {
+    let mut page_image_position = 0;
+    let mut soft_mask_applied = false;
+    for handle in &handles {
+        if soft_mask_applied && handle.is_soft_mask() {
+            continue;
+        }
+        soft_mask_applied &= handle.is_mask();
         let alt_text = page_alt_texts
             .and_then(|alts| alts.get(page_image_position))
             .and_then(|alt| alt.clone());
+        page_image_position += 1;
         if page_dimensions.is_some_and(|(width, height)| covers_full_page(&handle.bbox, width, height)) {
             outcomes.push(skipped_image_outcome(handle, page_number, alt_text));
+            // The image's /SMask is skipped with it rather than listed as a second entry. ~keep
+            soft_mask_applied = true;
             continue;
         }
-        match handle.decode() {
-            Ok(native_img) => outcomes.push(image_outcome_from_decoded(native_img, page_number, alt_text)),
-            Err(error) => {
-                tracing::debug!(page = page_idx, "image decompression failed: {error}");
-            }
+        if let Some(decoded) = decode_handle(handle, page_idx, page_number, alt_text) {
+            soft_mask_applied |= decoded.soft_mask_applied;
+            outcomes.push(decoded.outcome);
         }
     }
     outcomes
@@ -899,7 +948,7 @@ fn decoded_images_to_outcomes(
         let alt_text = page_alt_texts
             .and_then(|alts| alts.get(page_image_position))
             .and_then(|alt| alt.clone());
-        outcomes.push(image_outcome_from_decoded(native_img, page_number, alt_text));
+        outcomes.push(image_outcome_from_decoded(native_img, None, page_number, alt_text));
     }
     outcomes
 }

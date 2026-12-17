@@ -12,10 +12,39 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-type FontSet = Vec<(String, Arc<crate::fonts::FontInfo>)>;
+/// Streams everything a font identity covers into BLAKE3 and keeps 128 bits of the digest.
+///
+/// The process-wide font cache is shared by every document, so a 64-bit key would let two
+/// unrelated fonts (or a crafted pair) collide and serve one document another's font program.
+struct IdentityHasher(blake3::Hasher);
+
+impl IdentityHasher {
+    fn new() -> Self {
+        Self(blake3::Hasher::new())
+    }
+
+    fn finish128(&self) -> u128 {
+        let digest = self.0.finalize();
+        let mut head = [0u8; 16];
+        head.copy_from_slice(&digest.as_bytes()[..16]);
+        u128::from_le_bytes(head)
+    }
+}
+
+impl std::hash::Hasher for IdentityHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    fn finish(&self) -> u64 {
+        self.finish128() as u64
+    }
+}
+
+pub(super) type FontSet = Arc<Vec<(String, Arc<crate::fonts::FontInfo>)>>;
 
 pub(super) struct NamedFontSet {
-    identity: u64,
+    identity: u128,
     resolved: FontSet,
     donated: FontSet,
 }
@@ -45,7 +74,7 @@ impl PdfDocument {
                 return Ok(arc);
             }
         }
-        let resolved = self.deref_object_for_inks(font_obj)?;
+        let resolved = self.resolve_borrowed(font_obj)?;
         let info = crate::fonts::FontInfo::from_dict(&resolved, self)?;
         let arc = Arc::new(info);
         Ok(match font_obj.as_reference() {
@@ -75,53 +104,53 @@ impl PdfDocument {
     /// between fonts with vs without these features.
     /// `font_identity_hash_cheap` of `font_ref`'s object, memoized (an object's
     /// content is fixed within a document).
-    fn cached_font_identity_hash(&self, font_ref: ObjectRef) -> Option<u64> {
+    fn cached_font_identity_hash(&self, font_ref: ObjectRef) -> Option<u128> {
         if !self.font_identity_shared_cache_enabled.load(Ordering::Acquire) {
             return None;
         }
         if let Some(cached) = self.font_id_hash_cache.lock_or_recover().get(&font_ref) {
             return *cached;
         }
-        let font = self.load_object(font_ref).ok()?;
+        let font = self.load_object_shared(font_ref).ok()?;
         let identity = self.font_identity_hash_details(&font);
         let cached = identity.cacheable.then_some(identity.value);
         self.font_id_hash_cache.lock_or_recover().insert(font_ref, cached);
         cached
     }
 
-    fn font_set_identity_hash(&self, entries: &[(&String, &Object)]) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    fn font_set_identity_hash(&self, entries: &[(&String, &Object)]) -> Option<u128> {
+        use std::hash::Hash;
+        let mut hasher = IdentityHasher::new();
         for (name, font_obj) in entries {
             let font_ref = font_obj.as_reference()?;
             let font_hash = self.cached_font_identity_hash(font_ref)?;
             name.as_str().hash(&mut hasher);
             font_hash.hash(&mut hasher);
         }
-        Some(hasher.finish())
+        Some(hasher.finish128())
     }
 
     /// Document-aware font identity that follows every indirect object consumed
     /// by `FontInfo::from_dict`. PDF object numbers are local to one document;
     /// only resolved content can safely key the process-wide cache. ~keep
     #[cfg(test)]
-    pub(super) fn font_identity_hash_with_descendants(&self, font_obj: &Object) -> u64 {
+    pub(super) fn font_identity_hash_with_descendants(&self, font_obj: &Object) -> u128 {
         self.font_identity_hash_details(font_obj).value
     }
 
     pub(super) fn font_identity_hash_details(&self, font_obj: &Object) -> FontIdentityHash {
-        use std::hash::{Hash, Hasher};
+        use std::hash::Hash;
         let base = Self::font_identity_hash_cheap(font_obj);
         // Encrypted stream bytes are document-key-dependent ciphertext, so
         // neither hashing nor cross-document identity reuse is safe. ~keep
         if self.is_encrypted() || !self.font_identity_shared_cache_enabled.load(Ordering::Acquire) {
             return FontIdentityHash {
-                value: base,
+                value: u128::from(base),
                 cacheable: false,
                 subtree_depth: 0,
             };
         }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = IdentityHasher::new();
         base.hash(&mut hasher);
         let mut cacheable = true;
 
@@ -136,7 +165,7 @@ impl PdfDocument {
         }
 
         FontIdentityHash {
-            value: hasher.finish(),
+            value: hasher.finish128(),
             cacheable: cacheable && self.font_identity_shared_cache_enabled.load(Ordering::Acquire),
             subtree_depth: 0,
         }
@@ -293,8 +322,8 @@ impl PdfDocument {
         traversal: &mut FontHashTraversal,
         depth: usize,
     ) -> FontIdentityHash {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        use std::hash::Hash;
+        let mut hasher = IdentityHasher::new();
         traversal.begin_reference(depth);
         let cacheable = match self.load_object(reference) {
             Ok(resolved) => self.hash_pdf_object_resolved(&resolved, &mut hasher, traversal, depth),
@@ -305,7 +334,7 @@ impl PdfDocument {
         };
         let subtree_depth = traversal.end_reference();
         FontIdentityHash {
-            value: hasher.finish(),
+            value: hasher.finish128(),
             cacheable,
             subtree_depth,
         }
@@ -556,7 +585,7 @@ impl PdfDocument {
                     } else {
                         cached_set
                     };
-                    for (name, font_arc) in &to_add {
+                    for (name, font_arc) in to_add.iter() {
                         extractor.add_font_shared(name.clone(), Arc::clone(font_arc));
                     }
                     self.share_truetype_cmaps_counted(extractor);
@@ -609,7 +638,7 @@ impl PdfDocument {
                     } else {
                         cached_set
                     };
-                    for (name, font_arc) in &to_add {
+                    for (name, font_arc) in to_add.iter() {
                         extractor.add_font_shared(name.clone(), Arc::clone(font_arc));
                     }
                     self.share_truetype_cmaps_counted(extractor);
@@ -808,23 +837,24 @@ impl PdfDocument {
                 // the pre-donation set, under the same keys. See
                 // `donate_truetype_cmaps_within_set` for why this is safe to cache
                 // (it never reads any font outside `resolved`). ~keep
-                let donated = Self::donate_truetype_cmaps_within_set(&resolved);
+                let resolved: FontSet = Arc::new(resolved);
+                let donated: FontSet = Arc::new(Self::donate_truetype_cmaps_within_set(&resolved));
                 #[cfg(test)]
                 self.donation_call_count.fetch_add(1, Ordering::Relaxed);
 
                 if let Some(fdr) = font_dict_ref {
-                    self.font_set_cache.lock_or_recover().insert(fdr, resolved.clone());
+                    self.font_set_cache.lock_or_recover().insert(fdr, Arc::clone(&resolved));
                     self.font_set_donated_cache
                         .lock_or_recover()
-                        .insert(fdr, donated.clone());
+                        .insert(fdr, Arc::clone(&donated));
                 }
                 if let Some(key) = fingerprint {
                     self.font_fingerprint_cache
                         .lock_or_recover()
-                        .insert(key, resolved.clone());
+                        .insert(key, Arc::clone(&resolved));
                     self.font_fingerprint_donated_cache
                         .lock_or_recover()
-                        .insert(key, donated.clone());
+                        .insert(key, Arc::clone(&donated));
                 }
 
                 // Layer 4 is keyed by font NAMES alone, so it carries a combined
@@ -938,30 +968,9 @@ impl PdfDocument {
         let mut out: Vec<HashMap<String, String>> = Vec::with_capacity(n);
         for page_idx in 0..n {
             let mut lookup: HashMap<String, String> = HashMap::new();
-            // Inline get_page → Resources so this works without `rendering`. ~keep
-            let resources = match self.get_page(page_idx) {
-                Ok(page) => match page.as_dict() {
-                    Some(d) => {
-                        let r = d
-                            .get("Resources")
-                            .cloned()
-                            .unwrap_or(Object::Dictionary(std::collections::HashMap::new()));
-                        if let Some(rref) = r.as_reference() {
-                            self.load_object(rref)
-                                .unwrap_or(Object::Dictionary(std::collections::HashMap::new()))
-                        } else {
-                            r
-                        }
-                    }
-                    None => {
-                        out.push(lookup);
-                        continue;
-                    }
-                },
-                Err(_) => {
-                    out.push(lookup);
-                    continue;
-                }
+            let Ok(resources) = self.get_page_resources_shared(page_idx) else {
+                out.push(lookup);
+                continue;
             };
             let mut extractor = crate::extractors::TextExtractor::new();
             if self.load_fonts_public(&resources, &mut extractor).is_ok() {
@@ -998,24 +1007,8 @@ impl PdfDocument {
 
         let n = self.page_count()?;
         for page_idx in 0..n {
-            // Inline get_page_resources so this works without `rendering`. ~keep
-            let resources = match self.get_page(page_idx) {
-                Ok(page) => match page.as_dict() {
-                    Some(d) => {
-                        let r = d
-                            .get("Resources")
-                            .cloned()
-                            .unwrap_or(Object::Dictionary(std::collections::HashMap::new()));
-                        if let Some(rref) = r.as_reference() {
-                            self.load_object(rref)
-                                .unwrap_or_else(|_| Object::Dictionary(std::collections::HashMap::new()))
-                        } else {
-                            r
-                        }
-                    }
-                    None => continue,
-                },
-                Err(_) => continue,
+            let Ok(resources) = self.get_page_resources_shared(page_idx) else {
+                continue;
             };
             let mut extractor = crate::extractors::TextExtractor::new();
             if self.load_fonts_public(&resources, &mut extractor).is_err() {
@@ -1112,23 +1105,8 @@ impl PdfDocument {
 
         let n = self.page_count()?;
         for page_idx in 0..n {
-            let resources = match self.get_page(page_idx) {
-                Ok(page) => match page.as_dict() {
-                    Some(d) => {
-                        let r = d
-                            .get("Resources")
-                            .cloned()
-                            .unwrap_or(Object::Dictionary(std::collections::HashMap::new()));
-                        if let Some(rref) = r.as_reference() {
-                            self.load_object(rref)
-                                .unwrap_or_else(|_| Object::Dictionary(std::collections::HashMap::new()))
-                        } else {
-                            r
-                        }
-                    }
-                    None => continue,
-                },
-                Err(_) => continue,
+            let Ok(resources) = self.get_page_resources_shared(page_idx) else {
+                continue;
             };
             let mut extractor = crate::extractors::TextExtractor::new();
             if self.load_fonts_public(&resources, &mut extractor).is_err() {

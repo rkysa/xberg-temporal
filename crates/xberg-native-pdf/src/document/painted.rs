@@ -11,7 +11,6 @@ use std::sync::atomic::Ordering;
 use super::{MutexExt, PdfDocument};
 use crate::content::Operator;
 use crate::geometry::Rect;
-use crate::layout::Color;
 use crate::object::{Object, ObjectRef};
 
 /// Operators read when auditing a page stream and the Forms it paints for paint the path walker
@@ -111,7 +110,7 @@ impl PdfDocument {
 
     fn read_painted_regions(&self, page_index: usize) -> Option<Vec<Rect>> {
         let content = self.cached_page_content(page_index).ok()?;
-        let page = self.get_page(page_index).ok()?;
+        let page = self.get_page_shared(page_index).ok()?;
         let resources = page
             .as_dict()
             .and_then(|page| page.get("Resources"))
@@ -126,7 +125,7 @@ impl PdfDocument {
             fill: true,
             stroke: true,
         };
-        if !self.paints_resolved_colours(&content, resources.as_ref(), start, &mut audit) {
+        if !self.paints_resolved_colours(&content, resources.as_deref(), start, &mut audit) {
             return None;
         }
         let mut regions: Vec<Rect> = self
@@ -134,8 +133,8 @@ impl PdfDocument {
             .ok()?
             .iter()
             .filter(|path| {
-                path.fill_color.is_some_and(|color| !is_white(color))
-                    || (path.has_stroke() && path.stroke_color.is_some_and(|color| !is_white(color)))
+                path.fill_color.is_some_and(|color| !color.is_white())
+                    || (path.has_stroke() && path.stroke_color.is_some_and(|color| !color.is_white()))
             })
             .map(crate::elements::PathContent::rendered_bbox)
             .collect();
@@ -204,7 +203,7 @@ impl PdfDocument {
                 | Operator::CloseFillStrokeEvenOdd => model.fill && model.stroke,
                 Operator::Do { name } => {
                     let reference = xobjects
-                        .as_ref()
+                        .as_deref()
                         .and_then(Object::as_dict)
                         .and_then(|xobjects| xobjects.get(&name))
                         .and_then(Object::as_reference);
@@ -255,17 +254,11 @@ impl PdfDocument {
         audit.form_bytes = remaining;
         let form_resources = dict.get("Resources").and_then(|own| self.deref_object(own));
         audit.forms.push(reference);
-        let resolved = self.paints_resolved_colours(&data, form_resources.as_ref().or(resources), model, audit);
+        let resolved = self.paints_resolved_colours(&data, form_resources.as_deref().or(resources), model, audit);
         audit.forms.pop();
         if form_resources.is_some() {
             audit.verdicts.insert(verdict_key, resolved);
         }
         resolved
     }
-}
-
-fn is_white(color: Color) -> bool {
-    [color.r, color.g, color.b]
-        .iter()
-        .all(|channel| *channel >= WHITE_PAINT_MIN)
 }

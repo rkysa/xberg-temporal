@@ -406,40 +406,6 @@ fn test_extractor_with_config_copies_word_boundary_mode() {
 }
 
 #[test]
-fn test_partition_boundary_at_start() {
-    let extractor = TextExtractor::new();
-    let chars = vec![
-        CharacterInfo {
-            code: 65,
-            glyph_id: None,
-            width: 10.0,
-            x_position: 0.0,
-            tj_offset: None,
-            font_size: 12.0,
-            is_ligature: false,
-            original_ligature: None,
-            protected_from_split: false,
-        },
-        CharacterInfo {
-            code: 66,
-            glyph_id: None,
-            width: 10.0,
-            x_position: 10.0,
-            tj_offset: None,
-            font_size: 12.0,
-            is_ligature: false,
-            original_ligature: None,
-            protected_from_split: false,
-        },
-    ];
-
-    // Boundary at 0 means empty first cluster ~keep
-    let clusters = extractor.partition_characters_by_boundaries(&chars, vec![0]);
-    // Should have just one cluster (boundary at 0 produces no items before it) ~keep
-    assert!(!clusters.is_empty());
-}
-
-#[test]
 fn test_fill_cmyk_then_change_color_space() {
     let mut extractor = TextExtractor::new();
     extractor
@@ -922,6 +888,22 @@ fn test_is_monospace_font_recognizes_broad_mono_families() {
     assert!(is_monospace_font("CMTT10"));
     assert!(is_monospace_font("LMMono10-Regular"));
     assert!(is_monospace_font("DejaVu Sans Mono"));
+}
+
+#[test]
+fn test_is_monospace_font_recognizes_tex_and_system_typewriter_faces() {
+    assert!(is_monospace_font("ABCDEF+SFTT1000"));
+    assert!(is_monospace_font("ECTT1000"));
+    assert!(is_monospace_font("TeXGyreCursor-Regular"));
+    assert!(is_monospace_font("Monaco"));
+    assert!(is_monospace_font("LucidaConsole"));
+    assert!(is_monospace_font("Lucida Console"));
+    assert!(is_monospace_font("LucidaSansTypewriter-Bold"));
+    assert!(!is_monospace_font("SFRM1000"));
+    assert!(!is_monospace_font("LucidaSans"));
+    assert!(!is_monospace_font("ProjectTitle-Bold"));
+    assert!(!is_monospace_font("ABCDEF+ProjectTitle"));
+    assert!(!is_monospace_font("SFTT"));
 }
 
 #[test]

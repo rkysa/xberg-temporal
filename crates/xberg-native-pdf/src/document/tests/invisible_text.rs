@@ -380,3 +380,45 @@ fn keep_white_text_keeps_and_counts_nothing_in_spans_and_chars() {
     let _ = page_texts(&fresh);
     assert!(fresh.dropped_white_text_spans().is_empty());
 }
+
+/// The painting read leaves out render modes 3 and 7 and reads white text as the span read does;
+/// the read for the OCR bridge keeps white text wherever it sits.
+#[test]
+fn painting_spans_follow_the_white_text_rule_of_the_span_read() {
+    let content = format!(
+        "{VISIBLE_LINE}{HIDDEN_LINE}0 0 0.5 rg 40 440 200 30 re f\n\
+         BT /F1 10 Tf 1 g 1 0 0 1 50 450 Tm (Label) Tj ET\n\
+         BT /F1 10 Tf 0 g 3 Tr 1 0 0 1 50 300 Tm (Layer) Tj ET\n"
+    );
+    let texts =
+        |spans: Vec<crate::layout::TextSpan>| -> Vec<String> { spans.into_iter().map(|span| span.text).collect() };
+    let document =
+        PdfDocument::from_bytes(build_minimal_pdf_with_font(content.as_bytes())).expect("fixture PDF parses");
+
+    let painting = texts(document.extract_painting_spans(0).expect("fixture page extracts"));
+    assert!(shown(&painting, "Visible") && shown(&painting, "Label"), "{painting:?}");
+    assert!(
+        !shown(&painting, "Hidden") && !shown(&painting, "Layer"),
+        "{painting:?}"
+    );
+    let (transcript, bridge) = document
+        .extract_painting_text_and_spans(0)
+        .expect("fixture page extracts");
+    assert!(shown(&texts(bridge.clone()), "Hidden"));
+    let spans_only = document
+        .extract_painting_and_white_spans(0)
+        .expect("fixture page extracts");
+    assert_eq!(texts(spans_only), texts(bridge));
+    let text_only = document
+        .extract_text_without_nonpainting_glyphs(0)
+        .expect("fixture page extracts");
+    assert_eq!(text_only, transcript);
+    assert!(
+        text_only.contains("Hidden") && !text_only.contains("Layer"),
+        "{text_only:?}"
+    );
+
+    document.set_keep_white_text(true);
+    let painting = texts(document.extract_painting_spans(0).expect("fixture page extracts"));
+    assert!(shown(&painting, "Hidden") && !shown(&painting, "Layer"), "{painting:?}");
+}

@@ -299,9 +299,8 @@ fn enforce_page_limit_with(
 ///
 /// `run_ocr_pipeline_for_page` already builds a typed error for exactly this case, and its comment
 /// states the intent — "Degrading a per-page failure to a warning must not turn a wholesale OCR
-/// failure into a silently empty document". That guarantee was defeated one frame up, in the
-/// automatic-fallback arms of `extract_core_native`. The `force_ocr` path never had the bug: it
-/// propagates the identical error with `?`.
+/// failure into a silently empty document". Apply the same rule when the operator's VLM allowance
+/// prevents a forced OCR run from recovering with a later stage.
 ///
 /// Whitespace-only counts as nothing: a document yielding `"\n\n  "` is as total a loss as `""`.
 /// So does text of only lost-glyph markers: it is the same predicate that sends the page to OCR. ~keep
@@ -2798,11 +2797,13 @@ async fn apply_inline_image_ocr(imgs: &mut [crate::types::ExtractedImage], confi
     if let Some(limits) = config.security_limits.clone() {
         ocr_config_with_format.security_limits = Some(limits);
     }
+    let limits = ocr_config_with_format.security_limits.clone().unwrap_or_default();
     for img in imgs.iter_mut() {
         if config.cancel_token.as_ref().is_some_and(|t| t.is_cancelled()) {
             break;
         }
-        match backend.process_image(&img.data, &ocr_config_with_format).await {
+        let data = crate::extraction::image_decode::flatten_alpha_for_ocr(&img.data, &limits);
+        match backend.process_image(&data, &ocr_config_with_format).await {
             Ok(mut ocr_result) => {
                 crate::extraction::derive::backfill_public_tables(&mut ocr_result);
                 ocr_config.apply_public_element_policy(&mut ocr_result);
@@ -3093,7 +3094,7 @@ fn native_layout_readers_configured(config: &ExtractionConfig) -> bool {
     let formula_reads =
         cfg!(feature = "formula-recognition") && config.layout.as_ref().is_some_and(|l| l.formula_model.is_some());
     #[cfg(feature = "liter-llm")]
-    let vlm_reads = region_vlm::region_vlm_config(config).is_some();
+    let vlm_reads = region_vlm::region_plan(config).is_some();
     #[cfg(not(feature = "liter-llm"))]
     let vlm_reads = false;
     formula_reads || vlm_reads
@@ -3394,6 +3395,10 @@ impl PdfExtractor {
         let scoped_region_config = ocr::with_document_region_ocr_budget(config);
         #[cfg(all(feature = "ocr", feature = "tokio-runtime", not(target_arch = "wasm32")))]
         let config = scoped_region_config.as_ref();
+        #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+        let scoped_vlm_config = ocr::with_document_vlm_escalation_budget(config);
+        #[cfg(any(feature = "ocr", feature = "ocr-pipeline"))]
+        let config = scoped_vlm_config.as_ref();
 
         let content = content.into_copied();
         enforce_page_limit(&content, config)?;

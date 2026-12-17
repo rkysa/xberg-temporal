@@ -443,8 +443,7 @@ fn test_parse_trailer_empty_input() {
 }
 
 #[test]
-#[allow(deprecated)]
-fn test_page_count_u32_zero_pages() {
+fn test_page_count_zero_pages() {
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let off1 = pdf.len();
     pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
@@ -456,7 +455,7 @@ fn test_page_count_u32_zero_pages() {
     pdf.extend_from_slice(format!("{:010} 00000 n \n", off1).as_bytes());
     pdf.extend_from_slice(format!("{:010} 00000 n \n", off2).as_bytes());
     pdf.extend_from_slice(format!("trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n", xref_off).as_bytes());
-    assert_eq!(PdfDocument::from_bytes(pdf).unwrap().page_count_u32(), 0);
+    assert_eq!(PdfDocument::from_bytes(pdf).unwrap().page_count().unwrap(), 0);
 }
 
 /// Regression test: validate_object_at_offset must return true for
@@ -536,6 +535,28 @@ fn test_bounded_entry_cache_fifo_eviction_without_get() {
     assert!(c.get(&1).is_none(), "First inserted should be evicted");
     assert_eq!(c.get(&2), Some(&"b"));
     assert_eq!(c.get(&3), Some(&"c"));
+}
+
+#[test]
+fn test_bounded_entry_cache_evicts_in_last_use_order_after_many_hits() {
+    let mut c = BoundedEntryCache::new(4);
+    for key in 0..4u32 {
+        c.insert(key, key);
+    }
+    for _ in 0..1000 {
+        for key in [3u32, 1, 0] {
+            assert_eq!(c.get(&key), Some(&key));
+        }
+    }
+    // Last-use order is now 2 (never read), 3, 1, 0.
+    c.insert(10, 10);
+    assert!(c.get(&2).is_none(), "the never-read key is the least recently used");
+    c.insert(11, 11);
+    assert!(c.get(&3).is_none(), "the next least recently used key goes second");
+    assert_eq!(c.len(), 4);
+    for key in [1u32, 0, 10, 11] {
+        assert_eq!(c.get(&key), Some(&key));
+    }
 }
 
 #[test]
