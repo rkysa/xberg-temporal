@@ -570,6 +570,7 @@ pub async fn stage_postprocess_redact_render(
     #[cfg(all(feature = "ocr", feature = "tokio-runtime"))]
     super::fold_embedded_image_ocr_text_with_gap(
         &mut doc,
+        super::page_picture_text(&config.output_format),
         #[cfg(all(
             feature = "pdf",
             feature = "ocr",
