@@ -382,7 +382,11 @@ impl FlateDecoder {
         if let Some(output) = try_corrected_header(input, limit)? {
             return Ok(output);
         }
-        if let Some(output) = try_brute_force_scan(input, limit)? {
+        // A presized stream is a raster, where an operator search over misaligned output only ever
+        // matches by chance.
+        if expected_size.is_none()
+            && let Some(output) = try_brute_force_scan(input, limit)?
+        {
             return Ok(output);
         }
 
@@ -479,12 +483,11 @@ fn try_corrected_header(input: &[u8], limit: u64) -> Result<Option<Vec<u8>>> {
         header_byte = format_args!("0x{:02x}", first_byte),
         "invalid compression method in header byte, trying corrected header"
     );
-    let mut corrected = input.to_vec();
     // Replace CM bits (0-3) with 8 (deflate), keep CINFO bits (4-7) ~keep
-    corrected[0] = (first_byte & 0xF0) | 0x08;
+    let corrected_first = [(first_byte & 0xF0) | 0x08];
 
     let mut output = Vec::new();
-    let mut decoder = ZlibDecoder::new(&corrected[..]).take(limit);
+    let mut decoder = ZlibDecoder::new((&corrected_first[..]).chain(&input[1..])).take(limit);
     let read_ok = decoder.read_to_end(&mut output).is_ok();
     if read_ok && !output.is_empty() {
         check_limit(&output, limit)?;
@@ -524,42 +527,42 @@ fn try_brute_force_scan(input: &[u8], limit: u64) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-/// One offset attempt for [`try_brute_force_scan`]: decode from `offset` and
-/// accept the output only if it contains a recognizable PDF content-stream
-/// operator, whether the read completed cleanly or errored partway through.
-fn try_offset_deflate(input: &[u8], offset: usize, limit: u64) -> Result<Option<Vec<u8>>> {
-    let mut output = Vec::new();
-    let mut deflate_decoder = DeflateDecoder::new(&input[offset..]).take(limit);
-    let read_ok = deflate_decoder.read_to_end(&mut output).is_ok();
-    if output.is_empty() {
-        return Ok(None);
-    }
-    check_limit(&output, limit)?;
-    let decoded_str = String::from_utf8_lossy(&output);
-    let has_pdf_operators = decoded_str.contains("BT")
-        || decoded_str.contains("ET")
-        || decoded_str.contains("Tj")
-        || decoded_str.contains("TJ")
-        || decoded_str.contains("Tm")
-        || decoded_str.contains("Td");
+/// Output prefix inflated from each brute-force offset to look for an operator, so a corrupt
+/// stream costs a bounded probe per offset instead of up to the whole decompression cap.
+const OPERATOR_PROBE_BYTES: u64 = 64 * 1024;
 
-    if !has_pdf_operators {
-        if read_ok {
-            tracing::trace!(
-                filter = "FlateDecode",
-                offset,
-                bytes = output.len(),
-                "brute-force offset produced no valid PDF operators, trying next offset"
-            );
-        } else {
-            tracing::trace!(
-                filter = "FlateDecode",
-                offset,
-                "brute-force partial recovery has no valid PDF operators, trying next offset"
-            );
-        }
+const PDF_OPERATORS: [&[u8]; 6] = [b"BT", b"ET", b"Tj", b"TJ", b"Tm", b"Td"];
+
+fn has_pdf_operator(bytes: &[u8]) -> bool {
+    PDF_OPERATORS
+        .iter()
+        .any(|operator| memchr::memmem::find(bytes, operator).is_some())
+}
+
+/// One offset attempt for [`try_brute_force_scan`]: probe the first [`OPERATOR_PROBE_BYTES`] decoded
+/// from `offset` for a recognizable PDF content-stream operator, and only on a hit decode the whole
+/// stream, accepting it whether the read completed cleanly or errored partway through.
+fn try_offset_deflate(input: &[u8], offset: usize, limit: u64) -> Result<Option<Vec<u8>>> {
+    let mut probe = Vec::new();
+    let _ = DeflateDecoder::new(&input[offset..])
+        .take(OPERATOR_PROBE_BYTES.min(limit))
+        .read_to_end(&mut probe);
+    if !has_pdf_operator(&probe) {
+        tracing::trace!(
+            filter = "FlateDecode",
+            offset,
+            bytes = probe.len(),
+            "brute-force offset produced no valid PDF operators, trying next offset"
+        );
         return Ok(None);
     }
+
+    let mut output = Vec::new();
+    let read_ok = DeflateDecoder::new(&input[offset..])
+        .take(limit)
+        .read_to_end(&mut output)
+        .is_ok();
+    check_limit(&output, limit)?;
 
     if read_ok {
         tracing::warn!(
@@ -620,6 +623,34 @@ mod tests {
     #[test]
     fn looks_like_real_stream_rejects_empty() {
         assert!(!looks_like_real_stream(&[]));
+    }
+
+    fn zlib(original: &[u8]) -> Vec<u8> {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(original).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn corrected_header_retry_decodes_a_stream_whose_compression_method_nibble_is_wrong() {
+        let mut compressed = zlib(b"hello");
+        compressed[0] = (compressed[0] & 0xF0) | 0x07;
+        assert_ne!(compressed[0] & 0x0F, 8);
+
+        let direct = try_corrected_header(&compressed, DEFAULT_MAX_DECOMPRESSED_BYTES).unwrap();
+        assert_eq!(direct.as_deref(), Some(&b"hello"[..]));
+
+        let decoded = FlateDecoder::default().decode(&compressed, 0).unwrap();
+        assert_eq!(decoded, b"hello");
+    }
+
+    #[test]
+    fn corrected_header_retry_leaves_a_valid_header_alone() {
+        let compressed = zlib(b"hello");
+        assert_eq!(
+            try_corrected_header(&compressed, DEFAULT_MAX_DECOMPRESSED_BYTES).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -788,6 +819,73 @@ mod tests {
             let error_msg = format!("{}", e);
             assert!(error_msg.contains("FlateDecode decompression failed"));
         }
+    }
+
+    #[test]
+    fn a_presized_stream_skips_the_brute_force_scan_that_an_unsized_one_runs() {
+        let content = b"BT /F1 12 Tf (Hello) Tj ET";
+        let mut encoder = flate2::write::DeflateEncoder::new(vec![0xFF; 5], Compression::default());
+        encoder.write_all(content).unwrap();
+        let shifted = encoder.finish().unwrap();
+
+        let unsized_decode = FlateDecoder::default().decode(&shifted, 0).unwrap();
+        assert_eq!(unsized_decode, content);
+        assert!(
+            FlateDecoder::default()
+                .decode_presized(&shifted, 0, content.len())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_brute_force_scan_recovers_content_from_a_shifted_deflate_stream() {
+        let content = b"BT /F1 12 Tf (Hello) Tj ET";
+        let mut encoder = flate2::write::DeflateEncoder::new(vec![0xFF; 5], Compression::default());
+        encoder.write_all(content).unwrap();
+        let shifted = encoder.finish().unwrap();
+
+        let recovered = try_offset_deflate(&shifted, 5, DEFAULT_MAX_DECOMPRESSED_BYTES).unwrap();
+
+        assert_eq!(recovered.as_deref(), Some(&content[..]));
+    }
+
+    #[test]
+    fn the_brute_force_scan_rejects_a_shifted_stream_without_operators() {
+        let mut encoder = flate2::write::DeflateEncoder::new(vec![0xFF; 5], Compression::default());
+        encoder.write_all(&[0x01_u8; 4096]).unwrap();
+        let shifted = encoder.finish().unwrap();
+
+        assert!(
+            try_offset_deflate(&shifted, 5, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_brute_force_scan_ignores_an_operator_past_the_probe() {
+        let mut content = vec![0x01_u8; OPERATOR_PROBE_BYTES as usize];
+        content.extend_from_slice(b" BT ET");
+        let mut encoder = flate2::write::DeflateEncoder::new(vec![0xFF; 5], Compression::default());
+        encoder.write_all(&content).unwrap();
+        let shifted = encoder.finish().unwrap();
+
+        assert!(
+            try_offset_deflate(&shifted, 5, DEFAULT_MAX_DECOMPRESSED_BYTES)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn has_pdf_operator_matches_the_operators_the_lossy_string_search_matched() {
+        for operator in PDF_OPERATORS {
+            let mut bytes = vec![0xFF, 0x00, 0xC3];
+            bytes.extend_from_slice(operator);
+            assert!(has_pdf_operator(&bytes));
+        }
+        assert!(!has_pdf_operator(&[0xFF, b'B', 0x00, b'T', b't', b'j']));
+        assert!(!has_pdf_operator(b""));
     }
 
     #[test]

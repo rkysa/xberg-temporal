@@ -18,8 +18,8 @@ use crate::fonts::FontInfo;
 #[cfg(test)]
 use crate::fonts::unicode_decode::fallback_char_to_unicode;
 use crate::fonts::unicode_decode::{
-    DecodePolicy, TextCharIter, decode_text_to_unicode, fallback_extraction_char_to_unicode, strip_subset_prefix,
-    without_symbol_marker,
+    DecodePolicy, TextCharIter, decode_text_to_unicode, marks_symbol_font_losses, strip_subset_prefix,
+    with_fallback_extraction_char_to_unicode, without_symbol_marker,
 };
 use crate::geometry::Rect;
 use crate::layout::font_name::intern_font_name;
@@ -73,16 +73,36 @@ pub(crate) fn preserve_unmapped_glyphs() -> bool {
     PRESERVE_UNMAPPED_GLYPHS.load(Ordering::Relaxed)
 }
 
-/// The decoded text of one glyph of a simple font, with a preserved loss of a symbol font marked
-/// the way the Type0 decoder marks it. The marking is `mark_symbol_font_losses`, the only minter
-/// of the symbol marker. ~keep
-fn mark_inline_symbol_loss(text: String, font: &FontInfo) -> String {
-    use crate::fonts::unicode_decode::mark_symbol_font_losses;
-    let policy = DecodePolicy {
-        preserve_unmapped: preserve_unmapped_glyphs(),
-        ..DecodePolicy::default()
+/// Appends the decode of byte `code` of a simple font the byte-to-char table does not map: the
+/// font's own mapping, else the shared fallback. A preserved loss of a symbol font is marked the
+/// way the Type0 decoder marks it (`marks_symbol_font_losses` decides); control characters other than tab, LF and CR are dropped. Nothing is allocated
+/// per glyph. ~keep
+fn push_unmapped_simple_glyph(out: &mut String, font: &FontInfo, code: u32, unmapped_type3: bool) {
+    let preserve = preserve_unmapped_glyphs();
+    let mut push = |text: &str| {
+        if text == "\u{FFFD}" && !preserve {
+            return;
+        }
+        let policy = DecodePolicy {
+            preserve_unmapped: preserve,
+            ..DecodePolicy::default()
+        };
+        let mark_loss = marks_symbol_font_losses(text, Some(font), policy);
+        for ch in text.chars() {
+            let ch = if mark_loss && ch == '\u{FFFD}' {
+                crate::LOST_SYMBOL_GLYPH_MARKER
+            } else {
+                ch
+            };
+            if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
+                out.push(ch);
+            }
+        }
     };
-    mark_symbol_font_losses(text, Some(font), policy)
+    font.with_char_to_unicode(code, |mapped| match mapped {
+        Some(text) => push(text),
+        None => with_fallback_extraction_char_to_unicode(unmapped_type3, code, push),
+    });
 }
 
 /// Source of a space decision in the unified pipeline.
@@ -261,7 +281,7 @@ pub struct TextExtractionConfig {
     ///
     /// Controls whether WordBoundaryDetector is used as:
     /// - Tiebreaker: Only when TJ and geometric signals conflict (default)
-    /// - Primary: Before creating TextSpans from tj_character_array
+    /// - Primary: Judges the TJ offsets between an array's glyphs
     ///
     /// **Default**: WordBoundaryMode::Tiebreaker (backward compatible)
     pub word_boundary_mode: WordBoundaryMode,
@@ -1035,12 +1055,33 @@ pub(crate) fn is_monospace_font(font_name: &str) -> bool {
         "source code",
         "inconsolata",
         "cmtt", // pdfTeX Computer Modern Typewriter ~keep
+        "texgyrecursor",
+        "tex gyre cursor",
+        "monaco",
+        "lucidaconsole",
+        "lucida console",
+        "lucidasanstypewriter",
+        "lucida sans typewriter",
         "letter gothic",
         "ocr ", // OCR-A, OCR-B ~keep
         "fixedsys",
         "terminal",
     ];
-    MONO_MARKERS.iter().any(|m| lower.contains(m))
+    MONO_MARKERS.iter().any(|m| lower.contains(m)) || is_ec_typewriter(&lower)
+}
+
+/// Whether `lower`, a lowercased base font name, is an EC typewriter face: cm-super's `SFTT1000`
+/// or the EC fonts' `ECTT1000`, after an optional `ABCDEF+` subset tag. The prefix and the digit
+/// after it are anchored, since `sftt` and `ectt` also occur inside words (`ProjectTitle`).
+fn is_ec_typewriter(lower: &str) -> bool {
+    let base = match lower.split_once('+') {
+        Some((tag, base)) if tag.len() == 6 && tag.chars().all(|ch| ch.is_ascii_alphabetic()) => base,
+        _ => lower,
+    };
+    ["sftt", "ectt"].iter().any(|family| {
+        base.strip_prefix(family)
+            .is_some_and(|size| size.starts_with(|ch: char| ch.is_ascii_digit()))
+    })
 }
 
 /// True for codepoints in the main emoji / pictographic blocks.
@@ -2252,20 +2293,6 @@ impl TjBuffer {
         self.unicode.is_empty()
     }
 
-    /// Push a decoded glyph's Unicode text onto `unicode`, dropping control
-    /// characters other than tab/LF/CR. Takes the target buffer explicitly
-    /// (not `&mut self`) so callers can hold an outstanding borrow of another
-    /// `self` field (`cached_font`) across the call. Split out of `append`
-    /// (same filter, unchanged) — it was inlined at two call sites and both
-    /// nested four levels deep. ~keep
-    fn push_filtered_unicode(unicode: &mut String, s: &str) {
-        for ch in s.chars() {
-            if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                unicode.push(ch);
-            }
-        }
-    }
-
     /// Append a text string to the buffer.
     fn note_cmsy_slot(&mut self, bytes: &[u8]) {
         if self.unicode.is_empty() && bytes == b"V" {
@@ -2313,15 +2340,8 @@ impl TjBuffer {
                 let c = table[byte as usize];
                 if c != '\0' {
                     self.unicode.push(c);
-                } else if let Some(s) = font.char_to_unicode(byte as u32) {
-                    if s != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                        Self::push_filtered_unicode(&mut self.unicode, &mark_inline_symbol_loss(s, font));
-                    }
                 } else {
-                    let fb = fallback_extraction_char_to_unicode(self.unmapped_type3, byte as u32);
-                    if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                        Self::push_filtered_unicode(&mut self.unicode, &mark_inline_symbol_loss(fb, font));
-                    }
+                    push_unmapped_simple_glyph(&mut self.unicode, font, byte as u32, self.unmapped_type3);
                 }
             }
             self.record_decode(len_before, || bytes.len() == 1);
@@ -2475,7 +2495,7 @@ pub struct TextExtractor<'doc> {
     /// Whether the last glyph that was not a space stood for more than one letter (a ligature).
     after_ligature: bool,
     /// Resources dictionary (for accessing XObjects and fonts)
-    resources: Option<Object>,
+    resources: Option<Arc<Object>>,
     /// Reference to the document (for loading XObjects)
     document: Option<&'doc crate::document::PdfDocument>,
     /// Set of processed XObject references to avoid duplicates.
@@ -2569,6 +2589,10 @@ pub struct TextExtractor<'doc> {
     placed_hold_scope_start: usize,
     /// Number of hold groups opened on this page.
     placed_hold_groups: u32,
+    /// Group that holds the page's own `/PlacedPDF` text, or 0. Opened when the
+    /// page scan finds no ASCII word in the placed operands, so the decoded text
+    /// decides whether the region copies the text beside it.
+    placed_page_group: u32,
     /// This span run only reads verdicts for a char run: it skips the form span
     /// cache, so it opens the groups of the char run, which has no cache.
     verdict_run: bool,
@@ -2634,6 +2658,8 @@ pub struct TextExtractor<'doc> {
     /// to WordBoundaryDetector for primary word boundary detection.
     /// Per ISO 32000-1:2008 Section 9.4.4, character-level analysis improves accuracy.
     tj_character_array: Vec<CharacterInfo>,
+    /// Whether the `TJ` gaps recorded in `tj_character_array` took back the pull of a negative `Tc`. ~keep
+    tj_character_pull_taken_back: bool,
     /// Current X position in text space for character tracking
     ///
     /// Updated as each character in a TJ array is processed. Used to calculate
@@ -2648,11 +2674,17 @@ pub struct TextExtractor<'doc> {
     /// The word-boundary threshold that classified the lead of the `TJ` array in progress, so that the run
     /// truncation and the offset handling read the same value. ~keep
     lead_threshold: Option<f32>,
+    /// The negative-`Tc` pull the last `TJ` array of the current `BT` took back, with the text state it
+    /// was taken back under (#3967). ~keep
+    tj_pull_carry: Option<adaptive_spacing::TjPullCarry>,
+    /// The text matrix right after the last glyph a `Tj` or `TJ` drew, when no offset followed it, and
+    /// the `Tc` that glyph moved the pen by. ~keep
+    glyph_pen: Option<(Matrix, f32)>,
     /// Word boundary detection mode
     ///
     /// Controls whether WordBoundaryDetector is used as:
     /// - Tiebreaker: Only when TJ and geometric signals conflict (default)
-    /// - Primary: Before creating TextSpans from tj_character_array
+    /// - Primary: Judges the TJ offsets between an array's glyphs
     word_boundary_mode: WordBoundaryMode,
     /// Cached current font (updated on Tf). Avoids per-Tj HashMap lookup
     /// in advance_position_for_string.
@@ -2744,7 +2776,7 @@ impl<'doc> TextExtractor<'doc> {
         self.cmsy_proof_budget -= 1;
         let Some((doc, resources, resource)) = self
             .document
-            .zip(self.resources.as_ref())
+            .zip(self.resources.as_deref())
             .zip(resource)
             .map(|((doc, resources), resource)| (doc, resources, resource))
         else {

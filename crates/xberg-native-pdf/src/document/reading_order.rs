@@ -66,12 +66,12 @@ impl PdfDocument {
         let resources = match page_dict.get("Resources") {
             Some(r) => {
                 if let Some(ref_obj) = r.as_reference() {
-                    match self.load_object(ref_obj) {
+                    match self.load_object_shared(ref_obj) {
                         Ok(obj) => obj,
                         Err(_) => return false, // Can't resolve — be conservative ~keep
                     }
                 } else {
-                    r.clone()
+                    std::sync::Arc::new(r.clone())
                 }
             }
             None => return true,
@@ -84,9 +84,9 @@ impl PdfDocument {
 
         if let Some(font_obj) = res_dict.get("Font") {
             let font_dict = if let Some(ref_obj) = font_obj.as_reference() {
-                self.load_object(ref_obj).ok()
+                self.load_object_shared(ref_obj).ok()
             } else {
-                Some(font_obj.clone())
+                Some(std::sync::Arc::new(font_obj.clone()))
             };
             if let Some(fd) = font_dict
                 && let Some(d) = fd.as_dict()
@@ -101,9 +101,9 @@ impl PdfDocument {
         // to avoid expensive I/O for image-heavy PDFs (e.g., Deutsche: 375MB images). ~keep
         if let Some(xobj_obj) = res_dict.get("XObject") {
             let xobj_dict_obj = if let Some(ref_obj) = xobj_obj.as_reference() {
-                self.load_object(ref_obj).ok()
+                self.load_object_shared(ref_obj).ok()
             } else {
-                Some(xobj_obj.clone())
+                Some(std::sync::Arc::new(xobj_obj.clone()))
             };
             if let Some(xobj_dict_resolved) = xobj_dict_obj
                 && let Some(xobj_dict) = xobj_dict_resolved.as_dict()
@@ -116,6 +116,27 @@ impl PdfDocument {
                     } else if let Some(d) = xobj_ref.as_dict()
                         && d.get("Subtype").and_then(|s| s.as_name()) == Some("Form")
                     {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        // An ExtGState `/Font` selects a font with no /Font resource (ISO 32000-1 Table 58). ~keep
+        if let Some(states_obj) = res_dict.get("ExtGState") {
+            let states = match states_obj.as_reference() {
+                Some(reference) => self.load_object(reference).ok(),
+                None => Some(states_obj.clone()),
+            };
+            if let Some(states) = states
+                && let Some(states) = states.as_dict()
+            {
+                let selects_font = |state: &Object| state.as_dict().is_some_and(|state| state.contains_key("Font"));
+                for state in states.values() {
+                    let loaded = state
+                        .as_reference()
+                        .and_then(|reference| self.load_object(reference).ok());
+                    if loaded.as_ref().map_or_else(|| selects_font(state), selects_font) {
                         return false;
                     }
                 }
@@ -230,7 +251,7 @@ impl PdfDocument {
     /// only `/XObject` entries are `/Subtype /Image` with no `/Font`
     /// resources.
     pub fn has_text_layer(&self, page_index: usize) -> Result<bool> {
-        let page = self.get_page(page_index)?;
+        let page = self.get_page_shared(page_index)?;
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Page is not a dictionary".to_string(),
@@ -670,15 +691,42 @@ impl PdfDocument {
     /// person would see when viewing the content*"; per §14.8.2.4 NOTE 2
     /// (pdf.md:37380) a conforming reader *may choose* whether to use it. We
     /// decline a replacement that is **destructive**: it would suppress glyphs
-    /// carrying alphanumeric (letter/digit, any script) content while itself
-    /// carrying none — e.g. a producer tagging whole words with `" "` or `"-"`.
-    /// Such a value is not "equivalent to what a person would see", so we keep
-    /// the rendered glyphs (extracted via ToUnicode, §14.8.2.4) instead.
-    /// Legitimate ActualText — the spec's hyphenation EXAMPLE `(c)`→`k-`,
-    /// ligature/soft-hyphen substitution (NOTE 3), any real-character
-    /// replacement — is alphanumeric and passes.
+    /// carrying more alphanumeric (letter/digit, any script) content than it
+    /// carries itself — e.g. a producer tagging whole words with `" "` or `"-"`,
+    /// or a caption's `/ActualText` set on a marked-content sequence that also
+    /// draws the table beneath it. Such a value is not "equivalent to what a
+    /// person would see", so we keep the rendered glyphs (extracted via
+    /// ToUnicode, §14.8.2.4) instead. Legitimate ActualText — the spec's
+    /// hyphenation EXAMPLE `(c)`→`k-`, ligature/soft-hyphen substitution
+    /// (NOTE 3), any real-character replacement of equal or greater length —
+    /// carries as many letters and digits as the glyphs and passes.
+    ///
+    /// One rule decides: the replacement must cover what the glyphs show. The
+    /// glyphs and the replacement reduce to a multiset of marks: each letter
+    /// counts as one letter (a replacement may spell it differently), each
+    /// digit counts as itself, each hyphen counts as a hyphen (the line-wrap
+    /// join reads it). The replacement is destructive when any mark occurs
+    /// fewer times in it than in the glyphs. A spoken form of a formula
+    /// ("x squared plus one") drops the digits the glyphs show and is declined.
     fn actual_text_is_destructive(replacement: &str, covered_glyphs: &str) -> bool {
-        covered_glyphs.chars().any(char::is_alphanumeric) && !replacement.chars().any(char::is_alphanumeric)
+        use std::collections::HashMap;
+        fn marks(text: &str) -> HashMap<char, usize> {
+            let mut counts = HashMap::new();
+            for c in text.chars() {
+                let mark = match c {
+                    '-' | '\u{ad}' | '\u{2010}' => '-',
+                    c if c.is_alphabetic() => 'a',
+                    c if c.is_alphanumeric() => c,
+                    _ => continue,
+                };
+                *counts.entry(mark).or_insert(0) += 1;
+            }
+            counts
+        }
+        let kept = marks(replacement);
+        marks(covered_glyphs)
+            .into_iter()
+            .any(|(mark, shown)| kept.get(&mark).copied().unwrap_or(0) < shown)
     }
 
     fn actualtext_actions_for_page<F: Fn(&crate::structure::McidScope, u32) -> bool>(
@@ -1122,22 +1170,28 @@ impl PdfDocument {
     /// # }
     /// ```
     pub fn extract_spans(&self, page_index: usize) -> Result<Vec<crate::layout::TextSpan>> {
-        // Serve repeat per-page extractions from cache (the converters reach
-        // here twice per page; see `page_spans_cache`). A hit replays the raw
-        // read's MC-scope /ActualText entry, which the text assemblers read and a
-        // differently-filtered read may have replaced since. ~keep
+        self.shared_page_spans(page_index).map(|cached| cached.0.clone())
+    }
+
+    /// The page's spans as [`Self::extract_spans`] returns them, shared with the span cache instead
+    /// of copied.
+    ///
+    /// Repeat per-page extractions are served from cache (the converters reach here twice per
+    /// page; see `page_spans_cache`). A hit replays the raw read's MC-scope /ActualText entry,
+    /// which the text assemblers read and a differently-filtered read may have replaced since. ~keep
+    pub(crate) fn shared_page_spans(&self, page_index: usize) -> Result<std::sync::Arc<PageSpans>> {
         let cached = self.page_spans_cache.lock_or_recover().get(&page_index).cloned();
         if let Some(cached) = cached {
-            let (spans, mc_actualtext) = &*cached;
-            self.record_mc_actualtext(page_index, mc_actualtext.clone());
-            return Ok(spans.clone());
+            self.record_mc_actualtext(page_index, cached.1.clone());
+            return Ok(cached);
         }
         let (spans, mc_actualtext) = self.extract_spans_raw_with_mc_actualtext(page_index)?;
         let spans = self.postprocess_spans(page_index, spans)?;
+        let cached = std::sync::Arc::new((spans, mc_actualtext));
         self.page_spans_cache
             .lock_or_recover()
-            .insert(page_index, std::sync::Arc::new((spans.clone(), mc_actualtext)));
-        Ok(spans)
+            .insert(page_index, std::sync::Arc::clone(&cached));
+        Ok(cached)
     }
 
     /// Get (building and caching if needed) the lightweight search index for
@@ -1151,8 +1205,8 @@ impl PdfDocument {
         if let Some(cached) = self.search_index.lock_or_recover().get(&page_index) {
             return Ok(std::sync::Arc::clone(cached));
         }
-        let spans = self.extract_spans(page_index)?;
-        let index = std::sync::Arc::new(crate::search::SearchPageIndex::from_spans(&spans));
+        let spans = self.shared_page_spans(page_index)?;
+        let index = std::sync::Arc::new(crate::search::SearchPageIndex::from_spans(&spans.0));
         self.search_index
             .lock_or_recover()
             .insert(page_index, std::sync::Arc::clone(&index));

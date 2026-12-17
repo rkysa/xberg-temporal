@@ -34,7 +34,7 @@ impl PdfDocument {
         let mut visited = HashSet::new();
         let mut path = Vec::new();
 
-        let obj_nums: Vec<u32> = self.xref.entries.keys().copied().collect();
+        let obj_nums: Vec<u32> = self.xref.entries.keys().collect();
         for obj_num in obj_nums {
             let obj_ref = ObjectRef::new(obj_num, 0);
             if !visited.contains(&obj_ref) {
@@ -260,27 +260,14 @@ impl PdfDocument {
         let Some(res) = resources else {
             return map;
         };
-        let res = if let Some(r) = res.as_reference() {
-            match self.load_object(r) {
-                Ok(o) => o,
-                Err(_) => return map,
-            }
-        } else {
-            res.clone()
-        };
-        let Some(res_dict) = res.as_dict() else {
+        let Ok(res) = self.resolve_borrowed(res) else {
             return map;
         };
-        let Some(cs_entry) = res_dict.get("ColorSpace") else {
+        let Some(cs_entry) = res.as_dict().and_then(|dict| dict.get("ColorSpace")) else {
             return map;
         };
-        let cs_obj = if let Some(r) = cs_entry.as_reference() {
-            match self.load_object(r) {
-                Ok(o) => o,
-                Err(_) => return map,
-            }
-        } else {
-            cs_entry.clone()
+        let Ok(cs_obj) = self.resolve_borrowed(cs_entry) else {
+            return map;
         };
         let Some(cs_dict) = cs_obj.as_dict() else {
             return map;
@@ -335,7 +322,7 @@ impl PdfDocument {
 
         self.require_authenticated()?;
 
-        let page = self.get_page(page_index)?;
+        let page = self.get_page_shared(page_index)?;
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Page is not a dictionary".to_string(),
@@ -346,9 +333,9 @@ impl PdfDocument {
         let resources = match page_dict.get("Resources") {
             Some(res) => {
                 if let Some(ref_obj) = res.as_reference() {
-                    Some(self.load_object(ref_obj)?)
+                    Some(self.load_object_shared(ref_obj)?)
                 } else {
-                    Some(res.clone())
+                    Some(Arc::new(res.clone()))
                 }
             }
             None => None,
@@ -360,25 +347,21 @@ impl PdfDocument {
         };
 
         // Resource-name colour-space map for this page scope (§8.6.6 / §8.9.7). ~keep
-        let cs_map = std::sync::Arc::new(self.build_color_space_map(resources.as_ref()));
+        let cs_map = std::sync::Arc::new(self.build_color_space_map(resources.as_deref()));
 
-        let xobject_dict = if let Some(ref res) = resources {
-            if let Some(res_dict) = res.as_dict() {
-                if let Some(xobj_entry) = res_dict.get("XObject") {
-                    let resolved = if let Some(ref_obj) = xobj_entry.as_reference() {
-                        self.load_object(ref_obj)?
-                    } else {
-                        xobj_entry.clone()
-                    };
-                    resolved.as_dict().cloned()
-                } else {
-                    None
-                }
-            } else {
-                None
+        let xobjects_loaded;
+        let xobject_dict = match resources.as_deref().and_then(|res| res.as_dict()?.get("XObject")) {
+            Some(xobj_entry) => {
+                let resolved: &Object = match xobj_entry.as_reference() {
+                    Some(ref_obj) => {
+                        xobjects_loaded = self.load_object_shared(ref_obj)?;
+                        &xobjects_loaded
+                    }
+                    None => xobj_entry,
+                };
+                resolved.as_dict()
             }
-        } else {
-            None
+            None => None,
         };
 
         let mut handles = Vec::new();
@@ -405,7 +388,7 @@ impl PdfDocument {
                     }
                 }
                 Operator::Do { name } => {
-                    if let Some(ref xobj_dict_map) = xobject_dict {
+                    if let Some(xobj_dict_map) = xobject_dict {
                         let ctm = ctm_stack
                             .last()
                             .copied()
@@ -413,7 +396,7 @@ impl PdfDocument {
                         if let Ok(mut more) = self.collect_handles_from_do(
                             &name,
                             xobj_dict_map,
-                            resources.as_ref(),
+                            resources.as_deref(),
                             ctm,
                             &mut paint_order,
                             &mut xobject_stack,
@@ -436,6 +419,9 @@ impl PdfDocument {
             }
         }
 
+        for handle in &mut handles {
+            handle.page_index = Some(page_index);
+        }
         Ok(handles)
     }
 
@@ -462,10 +448,13 @@ impl PdfDocument {
         };
 
         let xobject_ref_opt = xobject_ref_obj.as_reference();
-        let xobject = if let Some(ref_obj) = xobject_ref_opt {
-            self.load_object(ref_obj)?
-        } else {
-            xobject_ref_obj.clone()
+        let xobject_loaded;
+        let xobject: &Object = match xobject_ref_opt {
+            Some(ref_obj) => {
+                xobject_loaded = self.load_object_shared(ref_obj)?;
+                &xobject_loaded
+            }
+            None => xobject_ref_obj,
         };
         let xobj_dict = match xobject.as_dict() {
             Some(d) => d,
@@ -495,7 +484,7 @@ impl PdfDocument {
                 if let (Some(ref_obj), Some(parent_res)) = (xobject_ref_opt, resources) {
                     self.collect_image_handles_from_form_xobject(
                         ref_obj,
-                        &xobject,
+                        xobject,
                         parent_res,
                         ctm,
                         paint_order,
@@ -541,6 +530,7 @@ impl PdfDocument {
                 &std::sync::Arc::new(color_spaces.clone()),
             ) {
                 handle.referenced_mask = true;
+                handle.referenced_soft_mask = key == "SMask";
                 handles.push(handle);
                 *paint_order += 1;
             }
@@ -596,7 +586,7 @@ impl PdfDocument {
         let form_resources_loaded;
         let form_resources: &Object = if let Some(form_res) = xobj_dict.get("Resources") {
             if let Some(ref_obj) = form_res.as_reference() {
-                form_resources_loaded = self.load_object(ref_obj)?;
+                form_resources_loaded = self.load_object_shared(ref_obj)?;
                 &form_resources_loaded
             } else {
                 form_res
@@ -609,7 +599,7 @@ impl PdfDocument {
         let form_xobject_dict = match form_resources.as_dict().and_then(|res| res.get("XObject")) {
             Some(xobj_entry) => {
                 let resolved: &Object = if let Some(ref_obj) = xobj_entry.as_reference() {
-                    form_xobject_loaded = self.load_object(ref_obj)?;
+                    form_xobject_loaded = self.load_object_shared(ref_obj)?;
                     &form_xobject_loaded
                 } else {
                     xobj_entry
@@ -767,10 +757,11 @@ impl PdfDocument {
         filter: &ImageExtractFilter,
     ) -> Result<Vec<crate::extractors::PdfImage>> {
         let _warnings = self.warning_scope();
+        let _page = crate::extractors::warnings::page_scope(page_index);
         use crate::content::Operator;
         use crate::content::parse_content_stream_images_only;
 
-        let page = self.get_page(page_index)?;
+        let page = self.get_page_shared(page_index)?;
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Page is not a dictionary".to_string(),
@@ -781,9 +772,9 @@ impl PdfDocument {
         let resources = match page_dict.get("Resources") {
             Some(res) => {
                 if let Some(ref_obj) = res.as_reference() {
-                    Some(self.load_object(ref_obj)?)
+                    Some(self.load_object_shared(ref_obj)?)
                 } else {
-                    Some(res.clone())
+                    Some(Arc::new(res.clone()))
                 }
             }
             None => None,
@@ -805,23 +796,19 @@ impl PdfDocument {
         let mut xobject_stack = Vec::new();
 
         // Pre-resolve XObject dictionary once (avoids re-resolving per Do operator) ~keep
-        let xobject_dict = if let Some(ref res) = resources {
-            if let Some(res_dict) = res.as_dict() {
-                if let Some(xobj_entry) = res_dict.get("XObject") {
-                    let resolved = if let Some(ref_obj) = xobj_entry.as_reference() {
-                        self.load_object(ref_obj)?
-                    } else {
-                        xobj_entry.clone()
-                    };
-                    resolved.as_dict().cloned()
-                } else {
-                    None
-                }
-            } else {
-                None
+        let xobjects_loaded;
+        let xobject_dict = match resources.as_deref().and_then(|res| res.as_dict()?.get("XObject")) {
+            Some(xobj_entry) => {
+                let resolved: &Object = match xobj_entry.as_reference() {
+                    Some(ref_obj) => {
+                        xobjects_loaded = self.load_object_shared(ref_obj)?;
+                        &xobjects_loaded
+                    }
+                    None => xobj_entry,
+                };
+                resolved.as_dict()
             }
-        } else {
-            None
+            None => None,
         };
 
         for op in operators {
@@ -845,7 +832,7 @@ impl PdfDocument {
                 }
 
                 Operator::Do { name } => {
-                    if let Some(ref xobj_dict) = xobject_dict {
+                    if let Some(xobj_dict) = xobject_dict {
                         let current_ctm = ctm_stack
                             .last()
                             .copied()
@@ -853,7 +840,7 @@ impl PdfDocument {
                         if let Ok(mut xobj_images) = self.extract_images_from_xobject_do(
                             &name,
                             xobj_dict,
-                            resources.as_ref(),
+                            resources.as_deref(),
                             current_ctm,
                             &mut xobject_stack,
                             filter,
@@ -903,10 +890,13 @@ impl PdfDocument {
         };
 
         let xobject_ref_opt = xobject_ref_obj.as_reference();
-        let xobject = if let Some(ref_obj) = xobject_ref_opt {
-            self.load_object(ref_obj)?
-        } else {
-            xobject_ref_obj.clone()
+        let xobject_loaded;
+        let xobject: &Object = match xobject_ref_opt {
+            Some(ref_obj) => {
+                xobject_loaded = self.load_object_shared(ref_obj)?;
+                &xobject_loaded
+            }
+            None => xobject_ref_obj,
         };
         let xobject_dict = xobject.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
@@ -976,10 +966,10 @@ impl PdfDocument {
                         };
                         &resolved_xobject
                     } else {
-                        &xobject
+                        xobject
                     }
                 } else {
-                    &xobject
+                    xobject
                 };
 
                 if let Ok(mut image) =
@@ -999,7 +989,7 @@ impl PdfDocument {
             "Form" => {
                 if let (Some(ref_obj), Some(parent_res)) = (xobject_ref_opt, resources)
                     && let Ok(mut form_images) =
-                        self.extract_images_from_form_xobject(ref_obj, &xobject, parent_res, ctm, xobject_stack, filter)
+                        self.extract_images_from_form_xobject(ref_obj, xobject, parent_res, ctm, xobject_stack, filter)
                 {
                     images.append(&mut form_images);
                 }
@@ -1063,7 +1053,7 @@ impl PdfDocument {
         let form_resources_loaded;
         let form_resources: &Object = if let Some(form_res) = xobj_dict.get("Resources") {
             if let Some(ref_obj) = form_res.as_reference() {
-                form_resources_loaded = self.load_object(ref_obj)?;
+                form_resources_loaded = self.load_object_shared(ref_obj)?;
                 &form_resources_loaded
             } else {
                 form_res
@@ -1076,7 +1066,7 @@ impl PdfDocument {
         let form_xobject_dict = match form_resources.as_dict().and_then(|res| res.get("XObject")) {
             Some(xobj_entry) => {
                 let resolved: &Object = if let Some(ref_obj) = xobj_entry.as_reference() {
-                    form_xobject_loaded = self.load_object(ref_obj)?;
+                    form_xobject_loaded = self.load_object_shared(ref_obj)?;
                     &form_xobject_loaded
                 } else {
                     xobj_entry

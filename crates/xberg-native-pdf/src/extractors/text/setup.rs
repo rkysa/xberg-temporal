@@ -81,6 +81,7 @@ impl<'doc> TextExtractor<'doc> {
             placed_hold: 0,
             placed_hold_scope_start: 0,
             placed_hold_groups: 0,
+            placed_page_group: 0,
             verdict_run: false,
             span_holds: Vec::new(),
             char_holds: Vec::new(),
@@ -92,10 +93,13 @@ impl<'doc> TextExtractor<'doc> {
             tj_sum_sq: 0.0,
             tj_stats_len: 0,
             tj_character_array: Vec::new(),
+            tj_character_pull_taken_back: false,
             current_x_position: 0.0,
             positioned_pen: None,
             drawn_end: None,
             lead_threshold: None,
+            tj_pull_carry: None,
+            glyph_pen: None,
             word_boundary_mode,
             cached_current_font: None,
             glyph_font_name: FontName::default(),
@@ -207,7 +211,7 @@ impl<'doc> TextExtractor<'doc> {
     ///
     /// This allows the extractor to access XObjects and fonts during extraction.
     pub fn set_resources(&mut self, resources: Object) {
-        self.resources = Some(resources);
+        self.resources = Some(Arc::new(resources));
     }
 
     /// Set the document reference for loading XObjects.

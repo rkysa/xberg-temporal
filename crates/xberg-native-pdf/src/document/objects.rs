@@ -120,6 +120,23 @@ impl LoadedObject {
     }
 }
 
+/// What [`PdfDocument::resolve_borrowed`] found.
+pub(crate) enum ResolvedObject<'a> {
+    Direct(&'a Object),
+    Shared(Arc<Object>),
+}
+
+impl std::ops::Deref for ResolvedObject<'_> {
+    type Target = Object;
+
+    fn deref(&self) -> &Object {
+        match self {
+            Self::Direct(object) => object,
+            Self::Shared(object) => object,
+        }
+    }
+}
+
 impl AsRef<Object> for LoadedObject {
     fn as_ref(&self) -> &Object {
         match self {
@@ -379,6 +396,27 @@ impl PdfDocument {
         &self.trailer
     }
 
+    /// Whether the reference identifies a live entry that parsed to its own object: an uncompressed
+    /// object that was replaced by a null placeholder after a parse failure does not count, and a
+    /// compressed one must be an actual stream member.
+    pub(crate) fn has_live_reference(&self, reference: ObjectRef) -> bool {
+        use crate::xref::XRefEntryType;
+        self.xref.get(reference.id).is_some_and(|entry| match entry.entry_type {
+            XRefEntryType::Uncompressed => {
+                entry.generation == reference.generation
+                    && !self.corrupt_placeholders.lock_or_recover().contains(&reference)
+            }
+            XRefEntryType::Compressed => {
+                reference.generation == 0
+                    && u32::try_from(entry.offset)
+                        .ok()
+                        .and_then(|stream| self.load_object_stream_objects(stream).ok().flatten())
+                        .is_some_and(|(members, _)| members.get_shared(&reference.id).is_some())
+            }
+            XRefEntryType::Free => false,
+        })
+    }
+
     /// Return every object ID known to this document.
     ///
     /// Unions the cross-reference table with any object IDs that were
@@ -407,12 +445,10 @@ impl PdfDocument {
     /// each `get_page_ref(i)` walks the tree from the root and stops at the
     /// i-th leaf, so collecting all n refs walks 1+2+...+n nodes.
     ///
-    /// Optimised for the common flat-tree case: when a `Pages` node's
-    /// `Count` matches `Kids.len()`, every kid is a leaf and we can take
-    /// the references straight from the array without loading each leaf.
-    /// Only when the tree is multi-level do we recurse and load child nodes.
+    /// Every node is loaded and classified by its `/Type` (or, without one, by
+    /// whether it has `/Kids`), and a branch that fails is skipped.
     pub(crate) fn all_page_refs(&self) -> Result<Vec<ObjectRef>> {
-        let catalog = self.catalog()?;
+        let catalog = self.catalog_shared()?;
         let catalog_dict = catalog.as_dict().ok_or_else(|| Error::InvalidObjectType {
             expected: "Dictionary".to_string(),
             found: catalog.type_name().to_string(),
@@ -424,7 +460,8 @@ impl PdfDocument {
 
         let mut out: Vec<ObjectRef> = Vec::new();
         let mut visited: HashSet<ObjectRef> = HashSet::new();
-        self.collect_page_refs(pages_ref, &mut out, &mut visited, 0)?;
+        let generation = self.page_cache_generation();
+        self.collect_page_refs(pages_ref, &mut out, &mut visited, generation, 0)?;
         Ok(out)
     }
 
@@ -433,6 +470,7 @@ impl PdfDocument {
         node_ref: ObjectRef,
         out: &mut Vec<ObjectRef>,
         visited: &mut HashSet<ObjectRef>,
+        generation: u64,
         depth: u32,
     ) -> Result<()> {
         if depth >= MAX_PAGE_TREE_DEPTH {
@@ -446,18 +484,24 @@ impl PdfDocument {
         if !visited.insert(node_ref) {
             return Ok(());
         }
-        let node = self.load_object(node_ref)?;
+        let node = self.load_object_shared(node_ref)?;
         let dict = match node.as_dict() {
             Some(d) => d,
             None => return Ok(()),
         };
 
-        let kids = match dict.get("Kids").and_then(|k| k.as_array()) {
-            Some(k) => k,
-            None => {
+        // Classified as the per-page walks classify a node, so this numbering matches theirs:
+        // only a `Page` is a page, and only a `Pages` node's `/Kids` are walked. ~keep
+        let kids = match super::pages::page_tree_node_type(dict) {
+            Some("Page") => {
                 out.push(node_ref);
                 return Ok(());
             }
+            Some("Pages") => match dict.get("Kids").and_then(|k| k.as_array()) {
+                Some(k) => k,
+                None => return Ok(()),
+            },
+            _ => return Ok(()),
         };
 
         // GH#1755: degrade rather than abort. One unloadable branch (corrupt object,
@@ -465,9 +509,13 @@ impl PdfDocument {
         // document. Matches `collect_all_pages`'s per-kid handling in `pages.rs`, and
         // brings this walker in line with the other four page-tree walkers, which all
         // skip a bad branch instead of failing the whole traversal. ~keep
+        let first_leaf = out.len();
         for kid in kids {
+            if self.page_limit.is_some_and(|count| out.len() >= count) {
+                break;
+            }
             if let Some(kid_ref) = kid.as_reference()
-                && let Err(error) = self.collect_page_refs(kid_ref, out, visited, depth + 1)
+                && let Err(error) = self.collect_page_refs(kid_ref, out, visited, generation, depth + 1)
             {
                 tracing::warn!(target: LOG_TARGET,
                     error_code = error.telemetry_code(),
@@ -475,6 +523,9 @@ impl PdfDocument {
                     "error collecting page ref from tree; skipping branch"
                 );
             }
+        }
+        if self.page_limit.is_none_or(|count| out.len() < count) {
+            self.verify_subtree_count(dict, out.len() - first_leaf, generation);
         }
         Ok(())
     }
@@ -637,7 +688,7 @@ impl PdfDocument {
     /// Cost is amortised across every recovered object.
     pub(super) fn recover_from_object_streams(&self) {
         let _warnings = self.warning_scope();
-        use crate::objstm::parse_object_stream_with_decryption_outcome;
+        use crate::objstm::parse_object_stream_in_budget;
 
         {
             let done = self.objstm_recovery_done.lock_or_recover();
@@ -683,7 +734,7 @@ impl PdfDocument {
             // Parse the stream body. ISO 32000-2:2020 §7.6.3 says ObjStm
             // shall NOT be individually encrypted, so skip decryption here
             // — mirrors the default branch in `load_compressed_object`. ~keep
-            let outcome = match parse_object_stream_with_decryption_outcome(&stream_obj, None, 0, 0) {
+            let outcome = match parse_object_stream_in_budget(&stream_obj, None, 0, 0, &self.objstm_inflate_budget) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     tracing::warn!(
@@ -789,8 +840,7 @@ impl PdfDocument {
     pub fn load_object(&self, obj_ref: ObjectRef) -> Result<Object> {
         self.load_object_for_read(obj_ref).map(|loaded| match loaded {
             LoadedObject::Cached(object) => {
-                #[cfg(test)]
-                self.cached_object_clone_count.fetch_add(1, Ordering::Relaxed);
+                self.count_cached_object_clone(Some(obj_ref));
                 Object::clone(&object)
             }
             fresh @ (LoadedObject::Fresh(_) | LoadedObject::Owned(_)) => fresh.into_object(),
@@ -812,6 +862,35 @@ impl PdfDocument {
             LoadedObject::Cached(object) | LoadedObject::Fresh(object) => object,
             LoadedObject::Owned(object) => Arc::new(object),
         })
+    }
+
+    /// Follows `obj` when it is an indirect reference, without copying it: a direct object is
+    /// borrowed in place and a cached one is shared.
+    pub(crate) fn resolve_borrowed<'a>(&self, obj: &'a Object) -> Result<ResolvedObject<'a>> {
+        match obj.as_reference() {
+            Some(reference) => self.load_object_shared(reference).map(ResolvedObject::Shared),
+            None => Ok(ResolvedObject::Direct(obj)),
+        }
+    }
+
+    /// Counts one deep copy of a cached object, for tests that pin a read path to none.
+    /// `reference` is the copied object, when the caller knows it.
+    pub(super) fn count_cached_object_clone(&self, reference: Option<ObjectRef>) {
+        #[cfg(test)]
+        {
+            self.cached_object_clone_count.fetch_add(1, Ordering::Relaxed);
+            if let Some(reference) = reference {
+                self.cached_object_clone_ids.lock_or_recover().push(reference.id);
+            }
+        }
+        #[cfg(not(test))]
+        let _ = reference;
+    }
+
+    /// Object numbers of the cached objects copied since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_cached_object_clone_ids(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.cached_object_clone_ids.lock_or_recover())
     }
 
     #[cfg(test)]
@@ -868,7 +947,7 @@ impl PdfDocument {
                         xref_misses: 1,
                         ..Default::default()
                     });
-                let available: Vec<u32> = self.xref.entries.keys().copied().take(20).collect();
+                let available: Vec<u32> = self.xref.entries.keys().take(20).collect();
                 tracing::trace!(target: LOG_TARGET,
                     "Object {} not in xref table. Total entries: {}. First 20 objects: {:?}",
                     obj_ref.id,
@@ -1627,6 +1706,7 @@ impl PdfDocument {
                     offset,
                     error_kind
                 );
+                self.corrupt_placeholders.lock_or_recover().insert(obj_ref);
                 Object::Null
             }
         };
@@ -1702,7 +1782,7 @@ impl PdfDocument {
     }
 
     fn load_object_stream_objects(&self, stream_obj_num: u32) -> Result<Option<(Arc<ObjectStreamMembers>, bool)>> {
-        use crate::objstm::parse_object_stream_with_decryption_outcome;
+        use crate::objstm::parse_object_stream_in_budget;
 
         let stream_ref = ObjectRef::new(stream_obj_num, 0);
         if let Some(cached) = self.object_stream_cache.lock_or_recover().get(&stream_ref).cloned() {
@@ -1728,16 +1808,22 @@ impl PdfDocument {
         let stream_obj = self.load_uncompressed_object(stream_ref, stream_entry.offset)?;
         let handler_ref = self.encryption_handler.lock_or_recover();
         let outcome = if let Some(handler) = handler_ref.as_ref() {
-            match parse_object_stream_with_decryption_outcome(&stream_obj, None, 0, 0) {
+            match parse_object_stream_in_budget(&stream_obj, None, 0, 0, &self.objstm_inflate_budget) {
                 Ok(outcome) => outcome,
                 Err(_) => {
                     let decrypt_fn =
                         |data: &[u8]| -> Result<Vec<u8>> { handler.decrypt_stream(data, stream_obj_num, 0) };
-                    parse_object_stream_with_decryption_outcome(&stream_obj, Some(&decrypt_fn), stream_obj_num, 0)?
+                    parse_object_stream_in_budget(
+                        &stream_obj,
+                        Some(&decrypt_fn),
+                        stream_obj_num,
+                        0,
+                        &self.objstm_inflate_budget,
+                    )?
                 }
             }
         } else {
-            parse_object_stream_with_decryption_outcome(&stream_obj, None, 0, 0)?
+            parse_object_stream_in_budget(&stream_obj, None, 0, 0, &self.objstm_inflate_budget)?
         };
         drop(handler_ref);
         self.trace_object_stream_recovery_once(stream_obj_num, &outcome);

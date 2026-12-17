@@ -357,8 +357,7 @@ pub(crate) fn detect_visual_order_run(chars_with_x: &[(char, f32)]) -> RunOrder 
 /// Single decision point for "given this [`RunOrder`] verdict (from
 /// [`detect_visual_order_run`]), should this flushed RTL run be reversed
 /// to logical order?" — shared by every `Tj`/`TJ` buffer-flush site
-/// (`flush_tj_buffer`, `flush_tj_span_buffer`, `cluster_to_span` in
-/// `extractors/text.rs`).
+/// (`flush_tj_buffer` and `flush_tj_span_buffer` in `extractors/text/`).
 ///
 /// Before this existed, each flush site independently re-implemented the
 /// identical three-way `match` on the verdict — and one site
@@ -377,8 +376,7 @@ pub(crate) fn detect_visual_order_run(chars_with_x: &[(char, f32)]) -> RunOrder 
 ///
 /// Callers remain responsible for deciding whether they have usable
 /// per-character geometry to hand `detect_visual_order_run` (that gating
-/// differs slightly per site — e.g. `cluster_to_span` tolerates a
-/// `chars_with_x` shorter than the decoded text on ligature expansion)
+/// differs slightly per site)
 /// and for computing `coarse_visual_order_heuristic`, the best coarse
 /// direction signal available (e.g. "buffer's net horizontal advance is
 /// positive" / "last glyph's x > first glyph's x") for the genuinely
@@ -607,6 +605,64 @@ pub fn wrap_rtl_isolates(text: &str, block_is_rtl: bool) -> String {
     out
 }
 
+/// Mark the positions that belong to a maximal number run, `digit (sep digit)*`.
+fn mark_number_runs(chars: &[char], is_digit: impl Fn(char) -> bool, is_sep: impl Fn(char) -> bool) -> Vec<bool> {
+    let n = chars.len();
+    let mut in_num = vec![false; n];
+    let mut i = 0;
+    while i < n {
+        if is_digit(chars[i]) {
+            let start = i;
+            let mut j = i + 1;
+            loop {
+                if j < n && is_digit(chars[j]) {
+                    j += 1;
+                } else if j + 1 < n && is_sep(chars[j]) && is_digit(chars[j + 1]) {
+                    j += 2;
+                } else {
+                    break;
+                }
+            }
+            for slot in in_num.iter_mut().take(j).skip(start) {
+                *slot = true;
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    in_num
+}
+
+/// UAX #9 W5: a sequence of European terminators adjacent to a European
+/// number becomes part of that number, so a sign touching the digits travels
+/// with them instead of reversing away as a neutral. The class comes from
+/// the `unicode-bidi` tables this module wraps rather than a second local
+/// list of sign characters.
+fn extend_over_terminators(chars: &[char], in_num: &mut [bool]) {
+    let n = chars.len();
+    let is_terminator = |c: char| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::ET;
+    let mut i = 0;
+    while i < n {
+        if !in_num[i] {
+            i += 1;
+            continue;
+        }
+        let mut before = i;
+        while before > 0 && is_terminator(chars[before - 1]) {
+            before -= 1;
+            in_num[before] = true;
+        }
+        while i < n && in_num[i] {
+            i += 1;
+        }
+        while i < n && is_terminator(chars[i]) {
+            in_num[i] = true;
+            i += 1;
+        }
+    }
+}
+
 /// Reverse a visual-order RTL run to logical order while keeping embedded
 /// number sequences in their natural left-to-right order — UAX #9 rule L2: a
 /// run of digits forms an even (LTR) embedding level inside RTL text and is
@@ -631,55 +687,8 @@ pub fn reverse_rtl_keep_numbers(s: &str) -> String {
             || ('\u{06F0}'..='\u{06F9}').contains(&c) // Extended Arabic-Indic ~keep
     };
     let is_sep = |c: char| matches!(c, '.' | ',' | ':' | '\u{066B}' | '\u{066C}');
-    // Mark which positions belong to a maximal number run (digit (sep digit)*). ~keep
-    let mut in_num = vec![false; n];
-    let mut i = 0;
-    while i < n {
-        if is_digit(chars[i]) {
-            let start = i;
-            let mut j = i + 1;
-            loop {
-                if j < n && is_digit(chars[j]) {
-                    j += 1;
-                } else if j + 1 < n && is_sep(chars[j]) && is_digit(chars[j + 1]) {
-                    j += 2;
-                } else {
-                    break;
-                }
-            }
-            for slot in in_num.iter_mut().take(j).skip(start) {
-                *slot = true;
-            }
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    // UAX #9 W5: a sequence of European terminators adjacent to a European
-    // number becomes part of that number, so a sign touching the digits travels
-    // with them instead of reversing away as a neutral. The class comes from
-    // the `unicode-bidi` tables this module wraps rather than a second local
-    // list of sign characters.
-    let is_terminator = |c: char| unicode_bidi::bidi_class(c) == unicode_bidi::BidiClass::ET;
-    let mut i = 0;
-    while i < n {
-        if !in_num[i] {
-            i += 1;
-            continue;
-        }
-        let mut before = i;
-        while before > 0 && is_terminator(chars[before - 1]) {
-            before -= 1;
-            in_num[before] = true;
-        }
-        while i < n && in_num[i] {
-            i += 1;
-        }
-        while i < n && is_terminator(chars[i]) {
-            in_num[i] = true;
-            i += 1;
-        }
-    }
+    let mut in_num = mark_number_runs(&chars, is_digit, is_sep);
+    extend_over_terminators(&chars, &mut in_num);
     // Walk right-to-left, emitting number runs forward and every other char
     // reversed (identical to a plain reversal when no number run is present). ~keep
     let mut out: Vec<char> = Vec::with_capacity(n);

@@ -54,12 +54,6 @@ impl PdfDocument {
         }
     }
 
-    /// Deprecated alias for `from_bytes`.
-    #[deprecated(since = "0.3.15", note = "Use `from_bytes` instead")]
-    pub fn open_from_bytes(data: Vec<u8>) -> Result<Self> {
-        Self::from_bytes(data)
-    }
-
     /// Open a PDF document from a file path.
     ///
     /// Reads the entire file into memory, then parses the PDF structure.
@@ -300,6 +294,7 @@ impl PdfDocument {
             trailer,
             object_cache: Mutex::new(object_cache),
             object_recovery_epoch: AtomicUsize::new(0),
+            corrupt_placeholders: Mutex::new(HashSet::new()),
             object_stream_cache: Mutex::new(BoundedObjectStreamCache::new(DEFAULT_OBJECT_STREAM_CACHE_MAX_BYTES)),
             object_stream_telemetry_seen: Mutex::new(BoundedRecoveryTelemetry::new(
                 DEFAULT_OBJECT_STREAM_RECOVERY_MARKERS,
@@ -312,6 +307,8 @@ impl PdfDocument {
             font_set_cache: Mutex::new(BoundedEntryCache::new(256)),
             font_fingerprint_cache: Mutex::new(BoundedEntryCache::new(256)),
             font_name_set_cache: Mutex::new(BoundedEntryCache::new(256)),
+            icc_projection_cache: Mutex::new(BoundedEntryCache::new(64)),
+            icc_cache: Arc::new(crate::color::DocumentIccCache::new()),
             font_set_donated_cache: Mutex::new(BoundedEntryCache::new(256)),
             font_fingerprint_donated_cache: Mutex::new(BoundedEntryCache::new(256)),
             #[cfg(test)]
@@ -320,6 +317,8 @@ impl PdfDocument {
             donation_apply_count: AtomicUsize::new(0),
             #[cfg(test)]
             cached_object_clone_count: AtomicUsize::new(0),
+            #[cfg(test)]
+            cached_object_clone_ids: Mutex::new(Vec::new()),
             font_identity_cache: Mutex::new(BoundedEntryCache::new(512)),
             font_id_hash_cache: Mutex::new(HashMap::new()),
             font_reference_hash_cache: Mutex::new(BoundedEntryCache::new(FONT_IDENTITY_MAX_RESOLVED_REFERENCES)),
@@ -331,10 +330,14 @@ impl PdfDocument {
             mc_actualtext_mcids: Mutex::new(HashMap::new()),
             script_baselines: Mutex::new(HashMap::new()),
             table_elements_cache: Mutex::new(None),
-            page_cache: Mutex::new(HashMap::new()),
-            page_cache_populated: AtomicBool::new(false),
+            page_cache: Mutex::new(pages::PageCache::default()),
+            page_cache_generation: AtomicU64::new(0),
+            page_count_cache: Mutex::new(None),
+            recovered_page_refs: Mutex::new(None),
+            page_tree_reports: Mutex::new(HashSet::new()),
             scanned_object_offsets: Mutex::new(prepopulated_scan),
             objstm_recovery_done: Mutex::new(false),
+            objstm_inflate_budget: crate::objstm::ObjectStreamInflateBudget::default(),
             xref_reconstructed,
             image_xobject_cache: Mutex::new(HashSet::new()),
             xobject_text_free_cache: Mutex::new(HashSet::new()),
@@ -352,6 +355,7 @@ impl PdfDocument {
             paired_geometry_pages: AtomicUsize::new(0),
             painted_regions_cache: Mutex::new(None),
             keep_white_text: AtomicBool::new(false),
+            page_limit: None,
             dropped_white_text: Mutex::new(HashMap::new()),
             small_painted_text: std::sync::OnceLock::new(),
             search_index: Mutex::new(HashMap::new()),
@@ -359,6 +363,8 @@ impl PdfDocument {
             running_artifact_signatures: Mutex::new(None),
             article_threads_cache: Mutex::new(None),
             output_intent_cmyk_profile_cache: Mutex::new(None),
+            separation_tint_cache: Mutex::default(),
+            devicen_colour_cache: Mutex::default(),
             accumulated_warnings: Mutex::new(Vec::new()),
             warning_sink,
             recovery: std::sync::Arc::default(),
@@ -738,6 +744,18 @@ impl PdfDocument {
                 cache.clear();
             }
             self.page_content_cache.lock_or_recover().clear();
+            self.icc_cache.clear();
+            // The page tree may decrypt to something else: drop every page read from it. The count
+            // is cleared after the generation moves on, so a count read before either stored first
+            // and is cleared here or fails the generation check in `cache_page_count`. ~keep
+            {
+                let mut page_cache = self.page_cache.lock_or_recover();
+                *page_cache = pages::PageCache::default();
+                self.page_cache_generation.fetch_add(1, Ordering::AcqRel);
+            }
+            *self.page_count_cache.lock_or_recover() = None;
+            *self.recovered_page_refs.lock_or_recover() = None;
+            self.page_tree_reports.lock_or_recover().clear();
             // Every per-page result read before authentication came from
             // undecrypted streams or an empty encrypted-page read. Both caches
             // now refuse a read that started before this clear, so no later read

@@ -72,7 +72,7 @@ pub struct TextSpan {
     pub word_spacing: f32,
     /// Horizontal scaling (Tz parameter)
     pub horizontal_scaling: f32,
-    /// If true, was created by WordBoundaryDetector primary detection.
+    /// Extraction leaves it false: Primary word-boundary mode creates its spans as the default mode does.
     pub primary_detected: bool,
     /// Artifact type classification for filtered content (PDF Spec Section 14.8.2.2)
     pub artifact_type: Option<ArtifactType>,
@@ -772,6 +772,13 @@ impl Color {
     /// Create a white color.
     pub fn white() -> Self {
         Self::new(1.0, 1.0, 1.0)
+    }
+
+    /// Whether every channel is at or above the threshold the text reader uses for white paint.
+    pub fn is_white(&self) -> bool {
+        [self.r, self.g, self.b]
+            .iter()
+            .all(|channel| *channel >= crate::document::painted::WHITE_PAINT_MIN)
     }
 }
 

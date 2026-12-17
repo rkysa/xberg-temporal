@@ -48,6 +48,8 @@ pub mod sidecar;
 mod text_contrast_probe;
 mod text_rasterizer;
 
+pub(crate) use text_rasterizer::{clear_font_file_cache, set_font_file_cache_budget};
+
 #[cfg(feature = "budget-probe")]
 #[doc(hidden)]
 pub use page_renderer::budget_probe;
@@ -759,7 +761,11 @@ pub fn exact_text_show_has_contrast(
 }
 
 #[cfg(test)]
+mod devicen_image_tests;
+#[cfg(test)]
 mod rgb8_raster_tests;
+#[cfg(test)]
+mod separation_image_tests;
 #[cfg(test)]
 mod text_ink_tests;
 
@@ -903,3 +909,5 @@ pub fn render_page_fit(
     opts.scale_override = Some(scale);
     render_page(doc, page_num, &opts)
 }
+#[cfg(test)]
+mod shared_object_tests;

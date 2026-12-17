@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::extractors::ccitt_bilevel;
 use crate::geometry::Rect;
 use crate::object::ObjectRef;
+use std::borrow::Cow;
 use std::cmp::min;
 use std::path::Path;
 
@@ -49,6 +50,9 @@ pub struct PdfImage {
     /// additive-clamp fallback.
     #[serde(skip)]
     icc_profile: Option<std::sync::Arc<crate::color::IccProfile>>,
+    /// Where the transform for `icc_profile` is compiled once for every image of the document.
+    #[serde(skip)]
+    icc_cache: ImageIccCache,
     /// Rendering intent from the image dictionary's `/Intent`, or the
     /// graphics-state default per ISO 32000-1:2008 §8.6.5.8.
     rendering_intent: crate::color::RenderingIntent,
@@ -96,6 +100,45 @@ pub struct PdfImage {
     /// when `/SMaskInData` is 1 or 2 and the image has no `/SMask`. (GH#1902) ~keep
     #[serde(skip)]
     soft_mask_in_data: Option<JpxSoftMaskInData>,
+    /// For a `/Separation` image, what each stored sample paints. `data` keeps the tints, which
+    /// separation-plate routing reads, so every conversion to displayable pixels maps them through
+    /// this. (GH#3972) ~keep
+    #[serde(skip)]
+    separation_tints: Option<std::sync::Arc<super::separation_tints::SeparationTintLut>>,
+    /// For a `/DeviceN` image, what each tuple of stored samples paints. `data` keeps the tints for
+    /// separation-plate routing, as for `separation_tints`. (GH#3975) ~keep
+    #[serde(skip)]
+    devicen_tints: Option<std::sync::Arc<super::devicen_tints::DeviceNTints>>,
+}
+
+/// The document cache an extracted image compiles its transform in; `None` for an image built
+/// by a caller. A cache is not part of what an image is, so it never affects equality.
+#[derive(Clone, Default)]
+struct ImageIccCache(Option<std::sync::Arc<crate::color::DocumentIccCache>>);
+
+impl ImageIccCache {
+    fn transform(
+        &self,
+        profile: &std::sync::Arc<crate::color::IccProfile>,
+        intent: crate::color::RenderingIntent,
+    ) -> std::sync::Arc<crate::color::Transform> {
+        match &self.0 {
+            Some(cache) => cache.transform(profile, intent).0,
+            None => std::sync::Arc::new(crate::color::Transform::new_srgb_target(profile.clone(), intent)),
+        }
+    }
+}
+
+impl PartialEq for ImageIccCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for ImageIccCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Shared" } else { "None" })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -128,12 +171,15 @@ impl PdfImage {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             ccitt_params: None,
             icc_profile: None,
+            icc_cache: ImageIccCache::default(),
             rendering_intent: crate::color::RenderingIntent::default(),
             samples_are_raw: true,
             decode_folded_in: false,
             raw_indexed_samples: None,
             color_key_samples: None,
             soft_mask_in_data: None,
+            separation_tints: None,
+            devicen_tints: None,
         }
     }
 
@@ -186,6 +232,24 @@ impl PdfImage {
         self.soft_mask_in_data.as_ref()
     }
 
+    /// Whether the stored samples are tints that display only through a tint transform, so no
+    /// conversion may read them as gray, RGB or CMYK. (GH#3972, GH#3975)
+    pub fn paints_through_tints(&self) -> bool {
+        self.separation_tints.is_some() || self.devicen_tints.is_some()
+    }
+
+    /// The ink count of a `/DeviceN` image whose tuples paint through its tint transform.
+    pub(crate) fn devicen_inks(&self) -> Option<usize> {
+        self.devicen_tints
+            .as_deref()
+            .map(super::devicen_tints::DeviceNTints::inks)
+    }
+
+    /// What each stored sample of a `/Separation` image paints; see the field docs.
+    pub(crate) fn separation_tints(&self) -> Option<&super::separation_tints::SeparationTintLut> {
+        self.separation_tints.as_deref()
+    }
+
     /// Create a new PDF image with spatial metadata.
     pub fn with_spatial(
         width: u32,
@@ -208,12 +272,15 @@ impl PdfImage {
             matrix,
             ccitt_params: None,
             icc_profile: None,
+            icc_cache: ImageIccCache::default(),
             rendering_intent: crate::color::RenderingIntent::default(),
             samples_are_raw: true,
             decode_folded_in: false,
             raw_indexed_samples: None,
             color_key_samples: None,
             soft_mask_in_data: None,
+            separation_tints: None,
+            devicen_tints: None,
         }
     }
 
@@ -258,12 +325,15 @@ impl PdfImage {
             matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             ccitt_params: Some(ccitt_params),
             icc_profile: None,
+            icc_cache: ImageIccCache::default(),
             rendering_intent: crate::color::RenderingIntent::default(),
             samples_are_raw: true,
             decode_folded_in: false,
             raw_indexed_samples: None,
             color_key_samples: None,
             soft_mask_in_data: None,
+            separation_tints: None,
+            devicen_tints: None,
         }
     }
 
@@ -386,19 +456,25 @@ impl PdfImage {
     /// matching `Transform::convert_{cmyk,rgb,gray}_*` method based on
     /// the source pixel format. Used by the `decode_cmyk_jpeg_to_rgb_…`,
     /// `cmyk_to_rgb_with_transform`, and `save_raw_as_*` paths.
-    fn build_icc_transform(&self) -> Option<crate::color::Transform> {
+    fn build_icc_transform(&self) -> Option<std::sync::Arc<crate::color::Transform>> {
         self.icc_profile
             .as_ref()
-            .map(|p| crate::color::Transform::new_srgb_target(p.clone(), self.rendering_intent))
+            .map(|p| self.icc_cache.transform(p, self.rendering_intent))
     }
 
     /// Save the image as PNG format.
     pub fn save_as_png(&self, path: impl AsRef<Path>) -> Result<()> {
+        if self.paints_through_tints() {
+            return self
+                .to_dynamic_image()?
+                .save_with_format(path, image::ImageFormat::Png)
+                .map_err(|e| Error::Image(format!("Failed to save PNG: {}", e)));
+        }
         match &self.data {
             ImageData::Jpeg(jpeg_data) => {
                 if self.color_space.components() == 4 {
                     let transform = self.build_icc_transform();
-                    let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_ref())?;
+                    let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_deref())?;
                     let buf = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(self.width, self.height, rgb)
                         .ok_or_else(|| Error::Image("Invalid CMYK image dimensions".to_string()))?;
                     buf.save_with_format(path, image::ImageFormat::Png)
@@ -415,13 +491,19 @@ impl PdfImage {
                 // wide-gamut (Adobe RGB, ProPhoto, …) or a calibrated
                 // grayscale other than sRGB gamma. ~keep
                 let transform = self.build_icc_transform();
-                save_raw_as_png(pixels, self.width, self.height, *format, transform.as_ref(), path)
+                save_raw_as_png(pixels, self.width, self.height, *format, transform.as_deref(), path)
             }
         }
     }
 
     /// Save the image as JPEG format.
     pub fn save_as_jpeg(&self, path: impl AsRef<Path>) -> Result<()> {
+        if self.paints_through_tints() {
+            return self
+                .to_dynamic_image()?
+                .save_with_format(path, image::ImageFormat::Jpeg)
+                .map_err(|e| Error::Image(format!("Failed to save JPEG: {}", e)));
+        }
         match &self.data {
             // Pass-through for RGB / grayscale JPEGs — viewers handle those
             // uniformly. CMYK JPEGs (4-channel ColorSpace such as DeviceCMYK
@@ -436,7 +518,7 @@ impl PdfImage {
             ImageData::Jpeg(jpeg_data) => {
                 if self.color_space.components() == 4 {
                     let transform = self.build_icc_transform();
-                    let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_ref())?;
+                    let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_deref())?;
                     let buf = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(self.width, self.height, rgb)
                         .ok_or_else(|| Error::Image("Invalid CMYK image dimensions".to_string()))?;
                     buf.save_with_format(path, image::ImageFormat::Jpeg)
@@ -447,7 +529,7 @@ impl PdfImage {
             }
             ImageData::Raw { pixels, format } => {
                 let transform = self.build_icc_transform();
-                save_raw_as_jpeg(pixels, self.width, self.height, *format, transform.as_ref(), path)
+                save_raw_as_jpeg(pixels, self.width, self.height, *format, transform.as_deref(), path)
             }
         }
     }
@@ -472,7 +554,9 @@ impl PdfImage {
                 let expected_gray = (self.width * self.height) as usize;
                 let expected_rgb = expected_gray * 3;
 
-                if *format == PixelFormat::Grayscale
+                let tinted = self.paints_through_tints();
+                if !tinted
+                    && *format == PixelFormat::Grayscale
                     && matches!(self.color_space, ColorSpace::DeviceGray | ColorSpace::CalGray)
                     && pixels.len() == expected_gray
                 {
@@ -482,13 +566,13 @@ impl PdfImage {
                     encoder
                         .write_image(pixels, self.width, self.height, image::ColorType::L8.into())
                         .map_err(|e| Error::Encode(format!("Failed to encode PNG: {}", e)))?;
-                } else if *format == PixelFormat::RGB && pixels.len() == expected_rgb {
+                } else if !tinted && *format == PixelFormat::RGB && pixels.len() == expected_rgb {
                     encoder
                         .write_image(pixels, self.width, self.height, image::ColorType::Rgb8.into())
                         .map_err(|e| Error::Encode(format!("Failed to encode PNG: {}", e)))?;
                 } else {
                     let dynamic_image = self.to_dynamic_image()?;
-                    let rgb = dynamic_image.to_rgb8();
+                    let rgb = dynamic_image.into_rgb8();
                     // `ImageBuffer::from_raw` accepts a buffer at least as long
                     // as the image needs, so a mis-declared depth can leave the
                     // RGB buffer larger than width×height×3. Reject that here
@@ -511,7 +595,7 @@ impl PdfImage {
             }
             ImageData::Jpeg(_) => {
                 let dynamic_image = self.to_dynamic_image()?;
-                let rgb = dynamic_image.to_rgb8();
+                let rgb = dynamic_image.into_rgb8();
                 encoder
                     .write_image(rgb.as_raw(), self.width, self.height, image::ColorType::Rgb8.into())
                     .map_err(|e| Error::Encode(format!("Failed to encode PNG: {}", e)))?;
@@ -526,11 +610,11 @@ impl PdfImage {
         use base64::{Engine, engine::general_purpose::STANDARD};
 
         match &self.data {
-            ImageData::Jpeg(jpeg_data) => {
+            ImageData::Jpeg(jpeg_data) if !self.paints_through_tints() => {
                 let base64_str = STANDARD.encode(jpeg_data);
                 Ok(format!("data:image/jpeg;base64,{}", base64_str))
             }
-            ImageData::Raw { .. } => {
+            ImageData::Jpeg(_) | ImageData::Raw { .. } => {
                 let png_bytes = self.to_png_bytes()?;
                 let base64_str = STANDARD.encode(&png_bytes);
                 Ok(format!("data:image/png;base64,{}", base64_str))
@@ -540,10 +624,40 @@ impl PdfImage {
 
     /// Convert this PDF image to a `DynamicImage`.
     pub fn to_dynamic_image(&self) -> Result<image::DynamicImage> {
-        match &self.data {
-            ImageData::Jpeg(jpeg_data) => self.jpeg_to_dynamic_image(jpeg_data),
-            ImageData::Raw { pixels, format } => self.raw_to_dynamic_image(pixels, format),
+        if let Some(tints) = self.devicen_tints.as_deref() {
+            return match &self.data {
+                ImageData::Raw { pixels, .. } => tints.map_samples(self.width, self.height, pixels),
+                ImageData::Jpeg(jpeg) => {
+                    let tuples = decode_devicen_jpeg(jpeg, tints.inks(), (self.width, self.height))?;
+                    tints.map_samples(self.width, self.height, &tuples)
+                }
+            };
         }
+        match (&self.data, self.separation_tints.as_deref()) {
+            (
+                ImageData::Raw {
+                    pixels,
+                    format: PixelFormat::Grayscale,
+                },
+                Some(tints),
+            ) => tints.map_samples(self.width, self.height, pixels),
+            (ImageData::Jpeg(jpeg_data), Some(tints)) => tints.map_image(self.jpeg_to_dynamic_image(jpeg_data)?),
+            (ImageData::Jpeg(jpeg_data), _) => self.jpeg_to_dynamic_image(jpeg_data),
+            (ImageData::Raw { pixels, format }, _) => self.raw_to_dynamic_image(Cow::Borrowed(pixels), format),
+        }
+    }
+
+    /// By-value [`to_dynamic_image`](Self::to_dynamic_image): the same pixels, but a raw
+    /// RGB or DeviceGray raster is moved into the result instead of copied. Every other
+    /// image kind decodes exactly as `to_dynamic_image` does.
+    pub fn into_dynamic_image(mut self) -> Result<image::DynamicImage> {
+        let tinted = self.devicen_tints.is_some() || self.separation_tints.is_some();
+        if !tinted && let ImageData::Raw { pixels, format } = &mut self.data {
+            let pixels = std::mem::take(pixels);
+            let format = *format;
+            return self.raw_to_dynamic_image(Cow::Owned(pixels), &format);
+        }
+        self.to_dynamic_image()
     }
 
     /// [`to_dynamic_image`](Self::to_dynamic_image) for `ImageData::Jpeg`.
@@ -555,7 +669,7 @@ impl PdfImage {
             // not honor the APP14 inversion and yields near-black output
             // (see decode_cmyk_jpeg_to_rgb_with_profile). ~keep
             let transform = self.build_icc_transform();
-            let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_ref())?;
+            let rgb = decode_cmyk_jpeg_to_rgb_with_profile(jpeg_data, transform.as_deref())?;
             return image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, rgb)
                 .ok_or_else(|| Error::Decode("Invalid CMYK image dimensions".to_string()))
                 .map(image::DynamicImage::ImageRgb8);
@@ -569,30 +683,30 @@ impl PdfImage {
     }
 
     /// [`to_dynamic_image`](Self::to_dynamic_image) for `ImageData::Raw`.
-    fn raw_to_dynamic_image(&self, pixels: &[u8], format: &PixelFormat) -> Result<image::DynamicImage> {
+    fn raw_to_dynamic_image(&self, pixels: Cow<'_, [u8]>, format: &PixelFormat) -> Result<image::DynamicImage> {
         let is_1bpc_gray = self.bits_per_component == 1 && matches!(self.color_space, ColorSpace::DeviceGray);
         if is_1bpc_gray && self.ccitt_params.is_some() {
-            return self.ccitt_to_dynamic_image(pixels);
+            return self.ccitt_to_dynamic_image(&pixels);
         }
         if is_1bpc_gray {
-            return self.unpack_1bpc_gray_to_dynamic_image(pixels);
+            return self.unpack_1bpc_gray_to_dynamic_image(&pixels);
         }
         match (format, self.color_space) {
             (PixelFormat::RGB, ColorSpace::DeviceRGB) => {
-                image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, pixels.to_vec())
+                image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, pixels.into_owned())
                     .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
                     .map(image::DynamicImage::ImageRgb8)
             }
             (PixelFormat::Grayscale, ColorSpace::DeviceGray) => {
-                image::ImageBuffer::<image::Luma<u8>, Vec<u8>>::from_raw(self.width, self.height, pixels.to_vec())
+                image::ImageBuffer::<image::Luma<u8>, Vec<u8>>::from_raw(self.width, self.height, pixels.into_owned())
                     .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
                     .map(image::DynamicImage::ImageLuma8)
             }
             _ => {
                 let rgb_pixels = match format {
-                    PixelFormat::Grayscale => pixels.iter().flat_map(|&g| vec![g, g, g]).collect(),
-                    PixelFormat::CMYK => cmyk_to_rgb_with_transform(pixels, self.build_icc_transform().as_ref()),
-                    PixelFormat::RGB => pixels.to_vec(),
+                    PixelFormat::Grayscale => gray_to_rgb(&pixels),
+                    PixelFormat::CMYK => cmyk_to_rgb_with_transform(&pixels, self.build_icc_transform().as_deref()),
+                    PixelFormat::RGB => pixels.into_owned(),
                 };
                 image::ImageBuffer::<image::Rgb<u8>, Vec<u8>>::from_raw(self.width, self.height, rgb_pixels)
                     .ok_or_else(|| Error::Decode("Invalid image dimensions".to_string()))
@@ -848,7 +962,7 @@ fn decode_array_inverts_1bpc(decode: Option<&crate::object::Object>) -> bool {
 /// `ColorSpace::DeviceN` is a unit variant: the parser keeps the tag and drops
 /// the name array, so `components()` can only answer a flat 4. Sample geometry
 /// needs the true count, and 4 is merely the most common one.
-fn devicen_ink_count(cs_obj: &crate::object::Object) -> Option<usize> {
+pub(super) fn devicen_ink_count(cs_obj: &crate::object::Object) -> Option<usize> {
     let arr = cs_obj.as_array()?;
     if !matches!(arr.first(), Some(crate::object::Object::Name(n)) if n == "DeviceN") {
         return None;
@@ -882,7 +996,7 @@ fn decode_ranges(decode: Option<&crate::object::Object>, ncomp: usize) -> Option
 /// Returns `None` for a `/BitsPerComponent` outside the spec's {1, 2, 4, 8}
 /// (Table 89) rather than trusting it as shift arithmetic: a malformed value
 /// must surface as a recoverable decode error, never a panic.
-fn samples_to_decoded_bytes(
+pub(super) fn samples_to_decoded_bytes(
     data: &[u8],
     width: u32,
     height: u32,
@@ -1106,7 +1220,7 @@ fn resolve_image_color_space_object(
     doc: Option<&crate::document::PdfDocument>,
     color_space_obj: &crate::object::Object,
     color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
-) -> Result<crate::object::Object> {
+) -> Result<(crate::object::Object, Option<ObjectRef>)> {
     use crate::object::Object;
 
     let resolved_color_space = if let Some(d) = doc {
@@ -1126,6 +1240,12 @@ fn resolve_image_color_space_object(
         }
     } else {
         color_space_obj.clone()
+    };
+
+    // Inlining `arr[1]` below drops the reference an ICCBased profile is cached under. ~keep
+    let second_reference = match &resolved_color_space {
+        Object::Array(arr) => arr.get(1).and_then(Object::as_reference),
+        _ => None,
     };
 
     let resolved_color_space = if let (Some(doc_mut), Object::Array(arr)) = (doc, &resolved_color_space) {
@@ -1149,7 +1269,7 @@ fn resolve_image_color_space_object(
         resolved_color_space
     };
 
-    Ok(resolved_color_space)
+    Ok((resolved_color_space, second_reference))
 }
 
 /// An image XObject's `/Width`, `/Height` and effective `/BitsPerComponent`,
@@ -1312,6 +1432,7 @@ fn resolve_indexed_and_icc_profile(
     doc: Option<&crate::document::PdfDocument>,
     color_space: ColorSpace,
     resolved_color_space: &crate::object::Object,
+    profile_reference: Option<ObjectRef>,
 ) -> Result<(
     Option<IndexedResolution>,
     Option<std::sync::Arc<crate::color::IccProfile>>,
@@ -1342,7 +1463,7 @@ fn resolve_indexed_and_icc_profile(
     // profile if one exists — the standard PDF/X assumption per
     // ISO 32000-1:2008 §14.11.5. ~keep
     let direct_icc_profile = if matches!(color_space, ColorSpace::ICCBased(_)) {
-        resolve_icc_profile_from_obj(doc, resolved_color_space)
+        resolve_iccbased_profile(doc, resolved_color_space, profile_reference)
     } else if color_space == ColorSpace::DeviceCMYK {
         doc.and_then(|d| d.output_intent_cmyk_profile())
     } else {
@@ -1423,11 +1544,12 @@ fn resolve_image_xobject_metadata(
         None => return Err(Error::Image("Image missing /ColorSpace".to_string())),
     };
 
-    let resolved_color_space = resolve_image_color_space_object(doc, color_space_obj, color_space_map)?;
+    let (resolved_color_space, second_reference) =
+        resolve_image_color_space_object(doc, color_space_obj, color_space_map)?;
 
     let color_space = parse_color_space(&resolved_color_space)?;
     let (indexed_resolution, direct_icc_profile) =
-        resolve_indexed_and_icc_profile(doc, color_space, &resolved_color_space)?;
+        resolve_indexed_and_icc_profile(doc, color_space, &resolved_color_space, second_reference)?;
 
     // Per §8.6.5.8, an image dictionary may override the graphics-state
     // rendering intent via `/Intent`. Unrecognised names fall through
@@ -1489,8 +1611,33 @@ pub fn extract_image_from_xobject_at(
     color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
     target: Option<(u32, u32)>,
 ) -> Result<PdfImage> {
+    extract_image(doc, xobject, obj_ref, color_space_map, target, true)
+}
+
+/// [`extract_image_from_xobject`] for a reader of the stored samples alone, such as
+/// separation-plate routing, which never converts them to display pixels and so has no use for a
+/// `/Separation` image's tint table.
+pub(crate) fn extract_image_samples_from_xobject(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+    obj_ref: Option<ObjectRef>,
+    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+) -> Result<PdfImage> {
+    extract_image(doc, xobject, obj_ref, color_space_map, None, false)
+}
+
+fn extract_image(
+    doc: Option<&crate::document::PdfDocument>,
+    xobject: &crate::object::Object,
+    obj_ref: Option<ObjectRef>,
+    color_space_map: Option<&std::collections::HashMap<String, crate::object::Object>>,
+    target: Option<(u32, u32)>,
+    with_tints: bool,
+) -> Result<PdfImage> {
     #[cfg(test)]
     DECODE_CALL_COUNT.with(|count| count.set(count.get() + 1));
+
+    let icc_cache = ImageIccCache(doc.map(|doc| std::sync::Arc::clone(&doc.icc_cache)));
 
     let dict = xobject
         .as_dict()
@@ -1522,6 +1669,14 @@ pub fn extract_image_from_xobject_at(
         is_ccitt,
         ccitt_params,
     } = resolve_image_xobject_metadata(doc, dict, color_space_map)?;
+    // A palette over a /Separation or /DeviceN base holds tints, which display through the base's
+    // tint transform. Plate routing reads the palette itself. (GH#3975) ~keep
+    let indexed_resolution = match (doc, indexed_resolution) {
+        (Some(doc), Some(ir)) if with_tints => {
+            Some(with_tinted_palette(doc, &resolved_color_space, ir, rendering_intent))
+        }
+        (_, ir) => ir,
+    };
 
     // Bit depth of the buffer actually stored: raised to 8 when a transform
     // below (sub-byte unpack, /Decode application, 16-bit reduction) rewrites
@@ -1610,7 +1765,7 @@ pub fn extract_image_from_xobject_at(
                 raw_indexed_samples = Some(indices.clone());
             }
             ImageData::Raw {
-                pixels: expand_indexed_image(indices, ir, width, height, 8, rendering_intent)?,
+                pixels: expand_indexed_image(indices, ir, width, height, 8, rendering_intent, &icc_cache)?,
                 format: PixelFormat::RGB,
             }
         } else {
@@ -1695,8 +1850,15 @@ pub fn extract_image_from_xobject_at(
         let decoded_data =
             decode_dimension_bounded_image_stream(doc, decode_object, obj_ref, expected_filter_output_size)?;
         if let Some(ir) = indexed_resolution.as_ref() {
-            let expanded =
-                expand_indexed_image(&decoded_data, ir, width, height, bits_per_component, rendering_intent)?;
+            let expanded = expand_indexed_image(
+                &decoded_data,
+                ir,
+                width,
+                height,
+                bits_per_component,
+                rendering_intent,
+                &icc_cache,
+            )?;
             // Palette lookup replaces index samples with 8-bit RGB, so the buffer
             // is no longer in the space or the depth the dictionary describes. ~keep
             samples_are_raw = false;
@@ -1855,7 +2017,64 @@ pub fn extract_image_from_xobject_at(
     // 8 whatever the dictionary declares (GH#1901). This is not a move out of
     // the raw sample space, so it does not take part in the check above. ~keep
     let effective_bpc = if is_jpx { 8 } else { stored_depth };
+    let separation_tints = match (doc, color_space) {
+        (Some(doc), ColorSpace::Separation) if with_tints => {
+            // A DCT or JPX stream, and a raw one whose unpack was refused, still owes its
+            // samples the /Decode map, so the table applies it. ~keep
+            let decode = (!decode_folded_in)
+                .then(|| decode_ranges(dict.get("Decode"), 1))
+                .flatten()
+                .and_then(|ranges| ranges.first().copied());
+            super::separation_tints::separation_tints(doc, &resolved_color_space, decode, rendering_intent)
+        }
+        _ => None,
+    };
+    let devicen_tints = match (doc, color_space, devicen_ink_count(&resolved_color_space)) {
+        (Some(doc), ColorSpace::DeviceN, Some(inks)) if with_tints => {
+            // A DCT stream is decoded only when it is painted, under the image budget, so its
+            // tuples are not known here and it maps through the lattice. ~keep
+            let stored = match &data {
+                ImageData::Jpeg(jpeg) => (jpeg_tuple_frame(jpeg) == Some((width, height, inks)))
+                    .then_some((None, 8))
+                    .ok_or(super::devicen_tints::Refusal::FrameMismatch),
+                ImageData::Raw { pixels, .. } => Ok((Some(pixels.as_slice()), effective_bpc)),
+            };
+            let tints = stored.and_then(|(stored, bits_per_component)| {
+                let samples = super::devicen_tints::DeviceNSamples {
+                    width,
+                    height,
+                    inks,
+                    bits_per_component,
+                    decode: (!decode_folded_in)
+                        .then(|| decode_ranges(dict.get("Decode"), inks))
+                        .flatten(),
+                    data: stored,
+                };
+                super::devicen_tints::devicen_tints(doc, &resolved_color_space, &samples, rendering_intent)
+            });
+            // An image PdfImageHandle::paints_through_tints reports as tinted must not hand on its
+            // tints as a picture, so any refusal but NotTinted fails the decode. ~keep
+            match tints {
+                Ok(tints) => Some(tints),
+                Err(super::devicen_tints::Refusal::NotTinted) => None,
+                Err(super::devicen_tints::Refusal::FrameMismatch)
+                    if !super::devicen_tints::space_paints_through_tints(doc, &resolved_color_space) =>
+                {
+                    None
+                }
+                Err(refusal) => {
+                    super::devicen_tints::warn_unmapped(doc, refusal);
+                    return Err(Error::Decode(
+                        "DeviceN image could not be mapped through its tint transform".to_string(),
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
     let mut image = PdfImage::new(width, height, color_space, effective_bpc, data);
+    image.separation_tints = separation_tints;
+    image.devicen_tints = devicen_tints;
     image.set_samples_are_raw(samples_are_raw);
     image.set_decode_folded_in(decode_folded_in);
     if let Some(indices) = raw_indexed_samples {
@@ -1880,6 +2099,7 @@ pub fn extract_image_from_xobject_at(
         image.set_icc_profile(p);
     }
     image.set_rendering_intent(rendering_intent);
+    image.icc_cache = icc_cache;
 
     if let Some(ccitt_params) = ccitt_params {
         image.set_ccitt_params(ccitt_params);
@@ -1917,6 +2137,7 @@ pub(crate) fn resolve_icc_profile_from_obj(
         return None;
     }
 
+    let reference = arr[1].as_reference();
     let profile_obj = match (&arr[1], doc) {
         (Object::Stream { .. }, _) => arr[1].clone(),
         (Object::Reference(r), Some(d)) => match d.load_object(*r) {
@@ -1935,9 +2156,98 @@ pub(crate) fn resolve_icc_profile_from_obj(
         .and_then(|obj| obj.as_integer())
         .filter(|n| matches!(*n, 1 | 3 | 4))? as u8;
 
-    let bytes = profile_obj.decode_stream_data().ok()?;
-    let profile = crate::color::IccProfile::parse(bytes, n)?;
-    Some(std::sync::Arc::new(profile))
+    let parse = || {
+        let bytes = profile_obj.decode_stream_data().ok()?;
+        crate::color::IccProfile::parse(bytes, n)
+    };
+    match (doc, reference) {
+        (Some(doc), Some(reference)) => doc.icc_cache.profile(reference, i64::from(n), parse),
+        _ => parse().map(std::sync::Arc::new),
+    }
+}
+
+/// [`resolve_icc_profile_from_obj`] for an ICCBased array whose stream may have been inlined:
+/// `reference` is the one it was loaded from, under which the document caches the profile.
+fn resolve_iccbased_profile(
+    doc: Option<&crate::document::PdfDocument>,
+    cs_obj: &crate::object::Object,
+    reference: Option<ObjectRef>,
+) -> Option<std::sync::Arc<crate::color::IccProfile>> {
+    use crate::object::Object;
+
+    match reference {
+        Some(reference) => resolve_icc_profile_from_obj(
+            doc,
+            &Object::Array(vec![Object::Name("ICCBased".to_string()), Object::Reference(reference)]),
+        ),
+        None => resolve_icc_profile_from_obj(doc, cs_obj),
+    }
+}
+
+/// The frame size and component count a JPEG header declares, or `None` for a header that does
+/// not read or a depth other than 8 bits.
+fn jpeg_tuple_frame(jpeg: &[u8]) -> Option<(u32, u32, usize)> {
+    let mut decoder = jpeg_decoder::Decoder::new(jpeg);
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let components = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => 1,
+        jpeg_decoder::PixelFormat::RGB24 => 3,
+        jpeg_decoder::PixelFormat::CMYK32 => 4,
+        jpeg_decoder::PixelFormat::L16 => return None,
+    };
+    Some((u32::from(info.width), u32::from(info.height), components))
+}
+
+/// The tuples of 8-bit tints a DCT-coded `/DeviceN` image of `inks` inks and `size` stores, a CMYK
+/// frame with its Adobe inversion undone. The header must declare that size and ink count, and the
+/// decoded samples fit the same 256 MiB bound a CMYK JPEG decode keeps.
+fn decode_devicen_jpeg(jpeg: &[u8], inks: usize, (width, height): (u32, u32)) -> Result<Vec<u8>> {
+    const MAX_TUPLE_BYTES: usize = 256 * 1024 * 1024;
+    let Some(frame) = jpeg_tuple_frame(jpeg) else {
+        return Err(Error::Decode("DeviceN JPEG header does not read".to_string()));
+    };
+    if frame != (width, height, inks) {
+        return Err(Error::Decode(format!(
+            "DeviceN JPEG frame {}x{} of {} components is not the {width}x{height} image of {inks} inks",
+            frame.0, frame.1, frame.2
+        )));
+    }
+    let bytes = (width as usize).saturating_mul(height as usize).saturating_mul(inks);
+    if bytes > MAX_TUPLE_BYTES {
+        return Err(Error::Decode(format!(
+            "DeviceN JPEG would decode to {bytes} bytes, exceeds guard limit of {MAX_TUPLE_BYTES} bytes"
+        )));
+    }
+    if inks == 4 {
+        return decode_cmyk_jpeg_to_raw_cmyk(jpeg);
+    }
+    jpeg_decoder::Decoder::new(jpeg)
+        .decode()
+        .map_err(|e| Error::Decode(format!("Failed to decode DeviceN JPEG: {e}")))
+}
+
+/// `ir` with its palette mapped to the sRGB its `/Separation` or `/DeviceN` base paints, or as it
+/// is for any other base. `indexed_space` is the `[/Indexed base hival lookup]` array.
+fn with_tinted_palette(
+    doc: &crate::document::PdfDocument,
+    indexed_space: &crate::object::Object,
+    ir: IndexedResolution,
+    intent: crate::color::RenderingIntent,
+) -> IndexedResolution {
+    let base = indexed_space
+        .as_array()
+        .and_then(|array| array.get(1))
+        .and_then(|base| doc.resolve_object(base).ok());
+    match base.and_then(|base| super::devicen_tints::tinted_palette(doc, &base, &ir.palette, ir.components, intent)) {
+        Some(palette) => IndexedResolution {
+            base_fmt: PixelFormat::RGB,
+            components: 3,
+            palette,
+            base_profile: None,
+        },
+        None => ir,
+    }
 }
 
 /// Outcome of resolving an `[/Indexed base hival lookup]` colour space:
@@ -2035,7 +2345,9 @@ fn resolve_indexed_base(
 
     // Resolve the base color-space object. When it's an array like
     // [/ICCBased <stream_ref>], resolve inner references so
-    // parse_color_space can read /N from the ICC stream dict. ~keep
+    // parse_color_space can read /N from the ICC stream dict. Inlining drops
+    // the reference an ICCBased profile is cached under, so keep it. ~keep
+    let mut profile_reference = None;
     let base_obj = if let Some(d) = doc {
         let outer = if let Some(r) = arr[1].as_reference() {
             d.load_object(r)?
@@ -2043,6 +2355,7 @@ fn resolve_indexed_base(
             arr[1].clone()
         };
         if let Object::Array(mut inner) = outer {
+            profile_reference = inner.get(1).and_then(Object::as_reference);
             for item in inner.iter_mut() {
                 if let Some(r) = item.as_reference()
                     && let Ok(resolved) = d.load_object(r)
@@ -2065,7 +2378,7 @@ fn resolve_indexed_base(
     // `None` — the decoder then falls back to §10.3.5 CMYK→RGB math as
     // if no profile were present. ~keep
     let base_profile = if matches!(base_cs, ColorSpace::ICCBased(_)) {
-        resolve_icc_profile_from_obj(doc, &base_obj)
+        resolve_iccbased_profile(doc, &base_obj, profile_reference)
     } else {
         None
     };
@@ -2213,11 +2526,12 @@ fn expand_indexed_image(
     height: u32,
     bpc: u8,
     rendering_intent: crate::color::RenderingIntent,
+    icc_cache: &ImageIccCache,
 ) -> Result<Vec<u8>> {
     let transform = ir
         .base_profile
-        .clone()
-        .map(|p| crate::color::Transform::new_srgb_target(p, rendering_intent));
+        .as_ref()
+        .map(|p| icc_cache.transform(p, rendering_intent));
     expand_indexed_to_rgb_with_transform(IndexedExpandParams {
         raw,
         palette: &ir.palette,
@@ -2226,7 +2540,7 @@ fn expand_indexed_image(
         width,
         height,
         bpc,
-        transform: transform.as_ref(),
+        transform: transform.as_deref(),
     })
 }
 
@@ -2769,6 +3083,12 @@ pub fn cmyk_to_rgb(cmyk: &[u8]) -> Vec<u8> {
     cmyk_to_rgb_with_transform(cmyk, None)
 }
 
+fn gray_to_rgb(gray: &[u8]) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(gray.len().saturating_mul(3));
+    rgb.extend(gray.iter().flat_map(|&g| [g, g, g]));
+    rgb
+}
+
 /// Like [`cmyk_to_rgb`] but routes through an ICC transform when given,
 /// and falls through to §10.3.5 otherwise. Used by save_raw_as_* when
 /// the source image carries an ICC profile.
@@ -3016,8 +3336,8 @@ fn save_raw_as_png(
             // gamut cameras) → convert to sRGB before writing. With no
             // profile the bytes are assumed sRGB already and passed through. ~keep
             let rgb = match icc_matches_format(transform, format) {
-                Some(t) => t.convert_rgb_buffer(pixels),
-                None => pixels.to_vec(),
+                Some(t) => Cow::Owned(t.convert_rgb_buffer(pixels)),
+                None => Cow::Borrowed(pixels),
             };
             let img = ImageBuffer::<Rgb<u8>, _>::from_raw(width, height, rgb)
                 .ok_or_else(|| Error::Image("Invalid RGB image dimensions".to_string()))?;
@@ -3034,7 +3354,7 @@ fn save_raw_as_png(
                 img.save_with_format(path, ImageFormat::Png)
                     .map_err(|e| Error::Image(format!("Failed to save PNG: {}", e)))
             } else {
-                let img = ImageBuffer::<Luma<u8>, _>::from_raw(width, height, pixels.to_vec())
+                let img = ImageBuffer::<Luma<u8>, _>::from_raw(width, height, pixels)
                     .ok_or_else(|| Error::Image("Invalid grayscale image dimensions".to_string()))?;
                 img.save_with_format(path, ImageFormat::Png)
                     .map_err(|e| Error::Image(format!("Failed to save PNG: {}", e)))
@@ -3063,8 +3383,8 @@ fn save_raw_as_jpeg(
     match format {
         PixelFormat::RGB => {
             let rgb = match icc_matches_format(transform, format) {
-                Some(t) => t.convert_rgb_buffer(pixels),
-                None => pixels.to_vec(),
+                Some(t) => Cow::Owned(t.convert_rgb_buffer(pixels)),
+                None => Cow::Borrowed(pixels),
             };
             let img = ImageBuffer::<Rgb<u8>, _>::from_raw(width, height, rgb)
                 .ok_or_else(|| Error::Image("Invalid RGB image dimensions".to_string()))?;
@@ -3079,7 +3399,7 @@ fn save_raw_as_jpeg(
                 img.save_with_format(path, ImageFormat::Jpeg)
                     .map_err(|e| Error::Image(format!("Failed to save JPEG: {}", e)))
             } else {
-                let img = ImageBuffer::<Luma<u8>, _>::from_raw(width, height, pixels.to_vec())
+                let img = ImageBuffer::<Luma<u8>, _>::from_raw(width, height, pixels)
                     .ok_or_else(|| Error::Image("Invalid grayscale image dimensions".to_string()))?;
                 img.save_with_format(path, ImageFormat::Jpeg)
                     .map_err(|e| Error::Image(format!("Failed to save JPEG: {}", e)))
@@ -3138,7 +3458,7 @@ fn decode_jbig2_image(
     // "successfully", after which nothing else in this function would have
     // caught the size before allocating. Fail fast on the dictionary values
     // alone rather than doing wasted decode work first. ~keep
-    let pixel_count = checked_jbig2_pixel_capacity(width, height)?;
+    checked_jbig2_pixel_capacity(width, height)?;
 
     // The Jbig2Decoder in src/decoders/jbig2.rs is a pass-through: it returns
     // the raw compressed bitstream unchanged, which is exactly what hayro-jbig2
@@ -3171,69 +3491,15 @@ fn decode_jbig2_image(
     // The codestream's page-information segment sizes the decoded page independently of the dictionary. ~keep
     let page_pixel_count = checked_jbig2_pixel_capacity(image.width(), image.height())?;
 
-    struct PixelCollector {
-        pixels: Vec<u8>,
-        row_buf: Vec<u8>,
-        limit: usize,
-        overflowed: bool,
-    }
-
-    impl PixelCollector {
-        fn has_room(&mut self, extra: usize) -> bool {
-            if self
-                .pixels
-                .len()
-                .saturating_add(self.row_buf.len())
-                .saturating_add(extra)
-                > self.limit
-            {
-                self.overflowed = true;
-            }
-            !self.overflowed
-        }
-    }
-
-    impl hayro_jbig2::Decoder for PixelCollector {
-        fn push_pixel(&mut self, black: bool) {
-            if self.has_room(1) {
-                self.row_buf.push(if black { 0 } else { 255 });
-            }
-        }
-
-        // chunk_count is the number of 8-pixel groups, not individual pixels. ~keep
-        fn push_pixel_chunk(&mut self, black: bool, chunk_count: u32) {
-            let v = if black { 0u8 } else { 255u8 };
-            let n = chunk_count as usize * 8;
-            if self.has_room(n) {
-                self.row_buf.extend(std::iter::repeat_n(v, n));
-            }
-        }
-
-        fn next_line(&mut self) {
-            if !self.overflowed {
-                self.pixels.append(&mut self.row_buf);
-            }
-        }
-    }
-
-    let mut collector = PixelCollector {
-        pixels: Vec::with_capacity(pixel_count.min(page_pixel_count)),
-        row_buf: Vec::with_capacity(width as usize),
-        limit: pixel_count.max(page_pixel_count),
-        overflowed: false,
-    };
-
-    image
-        .decode(&mut collector)
+    let pixels = image
+        .decode()
+        .map_err(|e| Error::Image(format!("JBIG2 pixel decode error: {e}")))?
+        .data_u8()
         .map_err(|e| Error::Image(format!("JBIG2 pixel decode error: {e}")))?;
-    if collector.overflowed {
-        return Err(Error::Image(
-            "JBIG2 decode produced more pixels than the page bound".to_string(),
-        ));
-    }
+    debug_assert_eq!(pixels.len(), page_pixel_count);
 
     Ok(ImageData::Raw {
-        pixels: collector.pixels,
+        pixels,
         format: PixelFormat::Grayscale,
     })
 }
@@ -3906,7 +4172,16 @@ mod indexed_tests {
         let ir = resolve_indexed_palette(None, &cs).unwrap().unwrap();
         assert_eq!(ir.components, 2, "one byte per colorant");
         assert_eq!(ir.highest_index(), 1, "two entries");
-        let rgb = expand_indexed_image(&[0, 1], &ir, 2, 1, 8, crate::color::RenderingIntent::default()).unwrap();
+        let rgb = expand_indexed_image(
+            &[0, 1],
+            &ir,
+            2,
+            1,
+            8,
+            crate::color::RenderingIntent::default(),
+            &ImageIccCache::default(),
+        )
+        .unwrap();
         assert_eq!(
             rgb[..3],
             cmyk_pixel_to_rgb(0xFF, 0, 0, 0),
@@ -3943,7 +4218,16 @@ mod indexed_tests {
         let ir = resolve_indexed_palette(None, &cs).unwrap().unwrap();
         assert_eq!(ir.highest_index(), 1, "two entries");
         let d65 = [0.9505, 1.0, 1.0890];
-        let rgb = expand_indexed_image(&[0, 1], &ir, 2, 1, 8, crate::color::RenderingIntent::default()).unwrap();
+        let rgb = expand_indexed_image(
+            &[0, 1],
+            &ir,
+            2,
+            1,
+            8,
+            crate::color::RenderingIntent::default(),
+            &ImageIccCache::default(),
+        )
+        .unwrap();
         assert_eq!(rgb[..3], lab_palette_to_rgb(&black, d65)[..], "entry 0 is Lab black");
         assert_eq!(rgb[3..], lab_palette_to_rgb(&white, d65)[..], "entry 1 is Lab white");
         assert_ne!(rgb[..3], rgb[3..], "the two entries differ");
@@ -4368,6 +4652,8 @@ pub struct PdfImageHandle<'doc> {
     /// in content-stream paint order.
     pub paint_order: usize,
     pub(crate) referenced_mask: bool,
+    /// Listed because the image before it names it as its `/SMask`.
+    pub(crate) referenced_soft_mask: bool,
     /// Axis-aligned bounding box of this image in PDF user space, computed
     /// during Phase 1 by applying the current transformation matrix to the
     /// unit rectangle `[0,0,1,1]`.
@@ -4390,9 +4676,52 @@ pub struct PdfImageHandle<'doc> {
     /// For an Indexed image (`[/Indexed base hival lookup]`, §8.6.6.3), the
     /// resolved de-indexed *base* colour space; `None` for non-Indexed images.
     indexed_base: Option<ColorSpace>,
+    /// The page the handle was listed from, which warnings raised by [`Self::decode`] name.
+    pub(crate) page_index: Option<usize>,
 }
 
 impl<'doc> PdfImageHandle<'doc> {
+    /// Whether this image's samples are tints that display only through a tint transform, judged
+    /// from its colour space as [`PdfImage::paints_through_tints`] would report once decoded, so
+    /// its stored stream is not a picture on its own. An image whose colour space does not resolve
+    /// counts as tinted. (GH#3972, GH#3975)
+    pub fn paints_through_tints(&self) -> bool {
+        if !matches!(self.color_space, ColorSpace::Separation | ColorSpace::DeviceN) {
+            return false;
+        }
+        let loaded;
+        let object = match &self.source {
+            PdfImageSource::XObject(reference) => match self.doc.load_object(*reference) {
+                Ok(object) => {
+                    loaded = object;
+                    &loaded
+                }
+                Err(_) => return true,
+            },
+            PdfImageSource::Inline { stream_object, .. } => stream_object,
+        };
+        let Some(space) = object.as_dict().and_then(|dict| dict.get("ColorSpace")) else {
+            return true;
+        };
+        resolve_image_color_space_object(Some(self.doc), space, Some(&self.color_space_resources))
+            .map_or(true, |(space, _)| {
+                super::devicen_tints::space_paints_through_tints(self.doc, &space)
+            })
+    }
+
+    /// Whether this entry is listed because another image names it as its `/Mask` or `/SMask`,
+    /// not because the page paints it.
+    #[must_use]
+    pub fn is_mask(&self) -> bool {
+        self.referenced_mask
+    }
+
+    /// Whether this entry is the `/SMask` of the image listed before it.
+    #[must_use]
+    pub fn is_soft_mask(&self) -> bool {
+        self.referenced_soft_mask
+    }
+
     /// Identity of an image XObject in this document.
     #[doc(hidden)]
     pub fn painted_object_reference(&self) -> Option<ObjectRef> {
@@ -4445,6 +4774,7 @@ impl<'doc> PdfImageHandle<'doc> {
     /// `decode`) without re-enumerating the page.
     pub fn decode(&self) -> Result<PdfImage> {
         use crate::extractors::extract_image_from_xobject;
+        let _page = self.page_index.map(crate::extractors::warnings::page_scope);
 
         let xobject_for_extract;
         let (obj, obj_ref) = match &self.source {
@@ -4613,6 +4943,10 @@ impl<'doc> PdfImageHandle<'doc> {
         self.indexed_base
     }
 }
+
+#[path = "soft_mask.rs"]
+mod soft_mask;
+pub use soft_mask::SoftMaskedImage;
 
 #[cfg(test)]
 #[path = "image_raw_bytes_limit_tests.rs"]
@@ -4864,6 +5198,7 @@ pub(crate) fn image_handle_from_xobject<'doc>(
         is_inline: false,
         paint_order,
         referenced_mask: false,
+        referenced_soft_mask: false,
         bbox,
         rotation_degrees,
         ctm,
@@ -4871,6 +5206,7 @@ pub(crate) fn image_handle_from_xobject<'doc>(
         source: PdfImageSource::XObject(obj_ref),
         color_space_resources: std::sync::Arc::clone(color_space_resources),
         indexed_base,
+        page_index: None,
     })
 }
 
@@ -4970,6 +5306,7 @@ pub(crate) fn image_handle_from_inline<'doc>(
         is_inline: true,
         paint_order,
         referenced_mask: false,
+        referenced_soft_mask: false,
         bbox,
         rotation_degrees,
         ctm,
@@ -4980,6 +5317,7 @@ pub(crate) fn image_handle_from_inline<'doc>(
         },
         color_space_resources: std::sync::Arc::clone(color_space_resources),
         indexed_base,
+        page_index: None,
     })
 }
 
@@ -5943,5 +6281,208 @@ mod dimension_range_tests {
         d.insert("Width".to_string(), Object::Integer(i64::from(u32::MAX) + 1 + 4));
         d.insert("Height".to_string(), Object::Integer(4));
         assert!(inline_image_dimensions(&d).is_none());
+    }
+}
+
+#[cfg(test)]
+mod gray_widening_tests {
+    use super::*;
+
+    #[test]
+    fn gray_to_rgb_repeats_each_sample_across_the_three_channels() {
+        assert_eq!(gray_to_rgb(&[0, 7, 255]), [0, 0, 0, 7, 7, 7, 255, 255, 255]);
+        assert!(gray_to_rgb(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_raw_gray_image_in_a_non_gray_color_space_widens_to_rgb() {
+        let img = PdfImage::new(
+            2,
+            1,
+            ColorSpace::DeviceRGB,
+            8,
+            ImageData::Raw {
+                pixels: vec![10, 200],
+                format: PixelFormat::Grayscale,
+            },
+        );
+
+        let rgb = img.to_dynamic_image().expect("decodes").into_rgb8();
+
+        assert_eq!(rgb.as_raw().as_slice(), [10, 10, 10, 200, 200, 200]);
+    }
+}
+
+#[cfg(test)]
+mod into_dynamic_image_tests {
+    use super::*;
+
+    fn raw(width: u32, height: u32, cs: ColorSpace, bpc: u8, pixels: Vec<u8>, format: PixelFormat) -> PdfImage {
+        PdfImage::new(width, height, cs, bpc, ImageData::Raw { pixels, format })
+    }
+
+    fn assert_same(img: PdfImage) {
+        let borrowed = img.to_dynamic_image().expect("borrowed decode");
+        let owned = img.into_dynamic_image().expect("owned decode");
+        assert_eq!(borrowed.color(), owned.color());
+        assert_eq!(borrowed.width(), owned.width());
+        assert_eq!(borrowed.height(), owned.height());
+        assert_eq!(borrowed.as_bytes(), owned.as_bytes());
+    }
+
+    #[test]
+    fn into_dynamic_image_matches_to_dynamic_image_for_every_raw_branch() {
+        assert_same(raw(
+            2,
+            1,
+            ColorSpace::DeviceRGB,
+            8,
+            vec![1, 2, 3, 4, 5, 6],
+            PixelFormat::RGB,
+        ));
+        assert_same(raw(
+            2,
+            1,
+            ColorSpace::DeviceGray,
+            8,
+            vec![9, 200],
+            PixelFormat::Grayscale,
+        ));
+        assert_same(raw(
+            2,
+            1,
+            ColorSpace::DeviceRGB,
+            8,
+            vec![10, 200],
+            PixelFormat::Grayscale,
+        ));
+        assert_same(raw(
+            1,
+            1,
+            ColorSpace::DeviceCMYK,
+            8,
+            vec![0, 128, 255, 10],
+            PixelFormat::CMYK,
+        ));
+        assert_same(raw(
+            2,
+            1,
+            ColorSpace::DeviceGray,
+            8,
+            vec![1, 2, 3, 4, 5, 6],
+            PixelFormat::RGB,
+        ));
+        assert_same(raw(
+            9,
+            2,
+            ColorSpace::DeviceGray,
+            1,
+            vec![0b1010_1010, 0x80, 0x55, 0x00],
+            PixelFormat::Grayscale,
+        ));
+    }
+
+    #[test]
+    fn into_dynamic_image_matches_to_dynamic_image_for_jpeg_data() {
+        let mut jpeg = Vec::new();
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .expect("encode jpeg");
+        assert_same(PdfImage::new(4, 4, ColorSpace::DeviceRGB, 8, ImageData::Jpeg(jpeg)));
+    }
+
+    #[test]
+    fn into_dynamic_image_reports_the_same_error_for_a_short_buffer() {
+        let img = raw(4, 4, ColorSpace::DeviceRGB, 8, vec![0; 5], PixelFormat::RGB);
+        let borrowed = img.to_dynamic_image().unwrap_err().to_string();
+        let owned = img.into_dynamic_image().unwrap_err().to_string();
+        assert_eq!(borrowed, owned);
+    }
+
+    #[test]
+    fn into_dynamic_image_moves_the_pixel_buffer() {
+        let pixels = vec![7u8; 12];
+        let ptr = pixels.as_ptr();
+        let img = raw(2, 2, ColorSpace::DeviceRGB, 8, pixels, PixelFormat::RGB);
+        let out = img.into_dynamic_image().expect("decode");
+        assert_eq!(out.as_bytes().as_ptr(), ptr);
+    }
+}
+
+#[cfg(test)]
+mod shared_icc_transform_tests {
+    use crate::rendering::{PageRenderer, RenderOptions};
+
+    /// Two pages that each fill in, and draw an image in, one shared `/ICCBased` CMYK space.
+    fn two_page_document() -> crate::document::PdfDocument {
+        let mut profile = vec![0u8; 128];
+        profile[8..12].copy_from_slice(&0x0400_0000u32.to_be_bytes());
+        profile[12..16].copy_from_slice(b"prtr");
+        profile[16..20].copy_from_slice(b"CMYK");
+        profile[20..24].copy_from_slice(b"Lab ");
+        profile[36..40].copy_from_slice(b"acsp");
+        let stream = |dict: &str, data: &[u8]| {
+            let mut body = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\nendstream");
+            body
+        };
+        let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 40] /Contents 5 0 R \
+                    /Resources << /ColorSpace << /CS0 [/ICCBased 6 0 R] >> /XObject << /Im0 7 0 R >> >> >>";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+            page.as_bytes().to_vec(),
+            page.as_bytes().to_vec(),
+            stream(
+                "",
+                b"/CS0 cs 0.2 0.4 0.6 0.1 sc 0 0 20 20 re f q 16 0 0 16 20 20 cm /Im0 Do Q",
+            ),
+            stream("/N 4", &profile),
+            stream(
+                "/Type /XObject /Subtype /Image /Width 16 /Height 16 /BitsPerComponent 8 \
+                 /ColorSpace [/ICCBased 6 0 R]",
+                &[64u8; 16 * 16 * 4],
+            ),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        let trailer = format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        );
+        pdf.extend_from_slice(trailer.as_bytes());
+        crate::document::PdfDocument::from_bytes(pdf).expect("open")
+    }
+
+    #[test]
+    fn extracted_images_of_one_document_share_one_compiled_transform() {
+        let doc = two_page_document();
+        let first = doc.extract_images(0).expect("page 1").remove(0);
+        let second = doc.extract_images(1).expect("page 2").remove(0);
+        let first = first.build_icc_transform().expect("ICC image");
+        let second = second.build_icc_transform().expect("ICC image");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_second_page_compiles_no_new_transform() {
+        let doc = two_page_document();
+        let mut renderer = PageRenderer::new(RenderOptions::default());
+        renderer.render_page(&doc, 0).expect("page 1");
+        assert!(renderer.icc_transform_cache_build_count() > 0);
+        renderer.render_page(&doc, 1).expect("page 2");
+        assert_eq!(renderer.icc_transform_cache_build_count(), 0);
     }
 }

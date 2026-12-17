@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Weak};
 
 pub(crate) use crate::cache::MutexExt;
@@ -138,7 +138,7 @@ pub struct PageInfo {
 /// This is a soft guardrail, not a hard ceiling. Real memory usage can be
 /// 1.5–2× the cap because `estimate_size` does not account for HashMap bucket
 /// overhead, Arc headers, or allocator padding.
-const DEFAULT_OBJECT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const DEFAULT_OBJECT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default maximum number of entries for the XObject span/image caches.
 const DEFAULT_XOBJECT_CACHE_MAX_ENTRIES: usize = 1024;
@@ -727,7 +727,7 @@ const FONT_IDENTITY_CONSUMED_DICTIONARY_FIELDS: &[&str] = &[
 
 #[derive(Clone, Copy)]
 struct FontIdentityHash {
-    value: u64,
+    value: u128,
     cacheable: bool,
     subtree_depth: usize,
 }
@@ -766,6 +766,9 @@ impl FontHashTraversal {
         frame.max_depth.saturating_sub(frame.entry_depth)
     }
 }
+
+/// A page's merged spans with the raw read's MC-scope /ActualText entry.
+pub(crate) type PageSpans = (Vec<crate::layout::TextSpan>, Option<HashSet<u32>>);
 
 /// PDF document.
 ///
@@ -815,6 +818,8 @@ pub struct PdfDocument {
     /// Advances only when object-stream loading publishes a previously absent or Null object.
     /// Path caches can then retry failures without retrying on every graphics-state use. ~keep
     object_recovery_epoch: AtomicUsize,
+    /// Objects whose failed parse became `Object::Null`; tells a corrupt object from a real null. ~keep
+    corrupt_placeholders: Mutex<HashSet<ObjectRef>>,
     /// Parsed object streams keyed by the stream reference and bounded by accounted bytes.
     object_stream_cache: Mutex<BoundedObjectStreamCache>,
     /// Bounded markers for streams whose aggregated recovery telemetry fired.
@@ -842,17 +847,24 @@ pub struct PdfDocument {
     /// Cached font sets keyed by /Font dictionary ObjectRef.
     /// Pages sharing the same /Font dict skip the entire load_fonts() loop.
     /// Bounded at 256 entries.
-    font_set_cache: Mutex<BoundedEntryCache<ObjectRef, Vec<(String, Arc<crate::fonts::FontInfo>)>>>,
+    font_set_cache: Mutex<BoundedEntryCache<ObjectRef, fonts::FontSet>>,
     /// Fingerprint-based font set cache for direct /Font dictionaries.
     /// Keyed by sorted font ObjectRefs hash, catches pages with different
     /// /Resources but same font references. Bounded at 256 entries.
-    font_fingerprint_cache: Mutex<BoundedEntryCache<u64, Vec<(String, Arc<crate::fonts::FontInfo>)>>>,
+    font_fingerprint_cache: Mutex<BoundedEntryCache<u64, fonts::FontSet>>,
     /// Name-based font set cache keyed by hash of sorted font names.
     /// Catches pages with different font ObjectRefs but the same font name→base font
     /// mapping (common in PDFs that create new font objects per page).
     /// One entry pairs both font sets with their combined identity hash.
     /// Bounded at 256 entries.
     font_name_set_cache: Mutex<BoundedEntryCache<u64, Arc<fonts::NamedFontSet>>>,
+    /// Compiled source-profile to sRGB transforms for `/ICCBased` streams reached through
+    /// single-colour projections, keyed by stream reference and declared `/N`. A failed build is
+    /// cached as `None` so a bad profile is not inflated again per colour. Bounded at 64 entries. ~keep
+    icc_projection_cache: Mutex<BoundedEntryCache<(ObjectRef, i64), Option<Arc<crate::color::Transform>>>>,
+    /// Embedded profiles and their transforms, shared by the renderer and the images it and the
+    /// extractor decode. Behind an `Arc` so an image can keep it after the call that built it.
+    pub(crate) icc_cache: Arc<crate::color::DocumentIccCache>,
     /// Donated companions to `font_set_cache` and `font_fingerprint_cache`,
     /// keyed identically. Holds the SAME dictionary's font set after TrueType cmap donation
     /// has run only among fonts that dictionary itself resolves — never against fonts a
@@ -862,9 +874,9 @@ pub struct PdfDocument {
     /// read before it. Donation that depends on a donor OUTSIDE this dictionary is not
     /// cached here; `TextExtractor::share_truetype_cmaps` still runs on every `load_fonts`
     /// call to cover that case, and is cheap when these fonts already carry a cmap. ~keep
-    font_set_donated_cache: Mutex<BoundedEntryCache<ObjectRef, Vec<(String, Arc<crate::fonts::FontInfo>)>>>,
+    font_set_donated_cache: Mutex<BoundedEntryCache<ObjectRef, fonts::FontSet>>,
     /// Donated companion to `font_fingerprint_cache`. See `font_set_donated_cache`.
-    font_fingerprint_donated_cache: Mutex<BoundedEntryCache<u64, Vec<(String, Arc<crate::fonts::FontInfo>)>>>,
+    font_fingerprint_donated_cache: Mutex<BoundedEntryCache<u64, fonts::FontSet>>,
     /// Counts calls to `donate_truetype_cmaps_within_set`, i.e. actual donation
     /// work rather than a cache hit. Test-only: proves donation runs once per
     /// font set across repeated page reads instead of once per page. ~keep
@@ -880,16 +892,18 @@ pub struct PdfDocument {
     /// Test-only: proves the font-loading borrow path never clones. ~keep
     #[cfg(test)]
     cached_object_clone_count: AtomicUsize,
+    #[cfg(test)]
+    cached_object_clone_ids: Mutex<Vec<u32>>,
     /// Per-font identity cache keyed by the resolved semantic content consumed by
     /// `FontInfo::from_dict`. Skips expensive parsing when a structurally identical
     /// font was already parsed.
     /// Bounded at 512 entries.
-    font_identity_cache: Mutex<BoundedEntryCache<u64, Arc<crate::fonts::FontInfo>>>,
+    font_identity_cache: Mutex<BoundedEntryCache<u128, Arc<crate::fonts::FontInfo>>>,
     /// Per-object resolved font identity, memoized. An object's content is fixed
     /// within a document, so the Layer-4 cache guard need not traverse each font's
     /// indirect semantic objects on every page. `None` means the identity was not
     /// safe for cross-object or cross-document reuse.
-    font_id_hash_cache: Mutex<HashMap<ObjectRef, Option<u64>>>,
+    font_id_hash_cache: Mutex<HashMap<ObjectRef, Option<u128>>>,
     /// Resolved identities that were proven safe for reuse by another font
     /// root in this document. Bounded by the traversal reference cap. ~keep
     font_reference_hash_cache: Mutex<BoundedEntryCache<ObjectRef, FontIdentityHash>>,
@@ -944,10 +958,23 @@ pub struct PdfDocument {
     /// Page object cache keyed by page index to avoid re-traversing the page tree.
     /// The page tree structure is static (§7.7.3.2), so pages can be safely cached.
     /// Mutex provides interior mutability for `&self` read-path methods.
-    page_cache: Mutex<HashMap<usize, Arc<Object>>>,
-    /// Whether the bulk page tree walk has been attempted (successful or not).
-    /// Prevents re-walking the tree on every cache miss for malformed PDFs.
-    page_cache_populated: AtomicBool,
+    /// Also records the generation whose bulk page tree walk was attempted (successful or not),
+    /// which prevents re-walking the tree on every cache miss for malformed PDFs.
+    page_cache: Mutex<pages::PageCache>,
+    /// Moved on by `authenticate` when it clears `page_cache`, so a page read that started before
+    /// it does not store a page decoded under the old state afterwards.
+    page_cache_generation: AtomicU64,
+    /// The visible page count once [`PdfDocument::page_count`] has read it, so a damaged page tree
+    /// is walked, recovered and reported once per document rather than once per caller (#3923).
+    /// Cleared when authentication changes what the page tree decrypts to.
+    page_count_cache: Mutex<Option<usize>>,
+    /// The pages a lookup falls back to when the page tree cannot be walked: those the tree still
+    /// reaches, then every other page a scan of the objects finds. Built once per document under
+    /// this lock, so each fallback neither rescans nor repeats its warnings (#3947).
+    recovered_page_refs: Mutex<Option<Arc<Vec<ObjectRef>>>>,
+    /// The page-tree recovery warnings already logged for this document. Every page lookup walks the
+    /// tree again, so a damaged node would otherwise be reported once per lookup (#3947).
+    page_tree_reports: Mutex<HashSet<String>>,
     /// Cached object offsets from full file scan (built on first xref miss).
     /// Maps object number to byte offset in file.
     scanned_object_offsets: Mutex<Option<HashMap<u32, u64>>>,
@@ -956,6 +983,8 @@ pub struct PdfDocument {
     /// cache because the sweep is only triggered on free-entry misses that
     /// also failed the file-body scan — the common path never needs it.
     objstm_recovery_done: Mutex<bool>,
+    /// The inflate past 100:1 every object stream of this document shares.
+    objstm_inflate_budget: crate::objstm::ObjectStreamInflateBudget,
     /// Whether this document's xref table came from full-file reconstruction
     /// (GH#1774) rather than a parsed xref table/stream. Reconstruction finds
     /// objects only via a literal "N G obj" header scan, so it is structurally
@@ -1005,8 +1034,7 @@ pub struct PdfDocument {
     /// `extract_page_tables` → `extract_words` → `page_reading_order`; this serves
     /// the second from cache. Cleared by redaction (`erase_region` /
     /// `clear_erase_regions`), the only span-affecting mutation.
-    page_spans_cache:
-        Mutex<BoundedEntryCache<usize, std::sync::Arc<(Vec<crate::layout::TextSpan>, Option<HashSet<u32>>)>>>,
+    page_spans_cache: Mutex<BoundedEntryCache<usize, std::sync::Arc<PageSpans>>>,
     /// Unfiltered, default-config content interpretations per page, before any
     /// ordering or postprocessing. One extraction reads the same page through the
     /// text pass, the ruled-table words, the heuristic table segments, the table
@@ -1028,6 +1056,8 @@ pub struct PdfDocument {
     /// Keep white text over unpainted page area instead of dropping it
     /// (`PdfDocument::set_keep_white_text`).
     keep_white_text: AtomicBool,
+    /// Visible page count for a prefix extraction, set before reading pages.
+    page_limit: Option<usize>,
     /// White text spans dropped over unpainted page area, by page index: the most any one read of
     /// the page dropped (`PdfDocument::dropped_white_text_spans`).
     dropped_white_text: Mutex<HashMap<usize, usize>>,
@@ -1073,6 +1103,11 @@ pub struct PdfDocument {
     /// lifetime here. `Some(None)` means "checked once, no usable CMYK
     /// OutputIntent" — distinct from `None` (not yet checked).
     output_intent_cmyk_profile_cache: Mutex<Option<Option<std::sync::Arc<crate::color::IccProfile>>>>,
+    /// Tint tables of `/Separation` images, shared by every image painted in the same colour
+    /// space; see `extractors::separation_tints`.
+    pub(crate) separation_tint_cache: Mutex<crate::extractors::separation_tints::TintTableCache>,
+    /// Colours evaluated for `/DeviceN` images; see `extractors::devicen_tints`.
+    pub(crate) devicen_colour_cache: Mutex<crate::extractors::devicen_tints::DeviceNColourCache>,
     /// Accumulated extraction warnings for programmatic inspection.
     /// Populated when silent fallbacks occur (font not found, CMap absent, etc.).
     /// Retrieve with [`PdfDocument::warnings`]; drain with [`PdfDocument::take_warnings`].
@@ -1524,6 +1559,24 @@ impl PdfDocument {
     /// the pure-RTL merge path.
     const RTL_WORD_BOUNDARY: char = '\u{F8FF}';
 
+    /// The compiled source-to-sRGB transform for an `/ICCBased` stream, built by `build` on the
+    /// first request for `(reference, n)` and shared afterwards. The lock is not held while
+    /// `build` runs, so two threads may both build once; the later insert replaces the earlier.
+    pub(crate) fn icc_projection_transform(
+        &self,
+        reference: ObjectRef,
+        n: i64,
+        build: impl FnOnce() -> Option<crate::color::Transform>,
+    ) -> Option<Arc<crate::color::Transform>> {
+        let key = (reference, n);
+        if let Some(hit) = self.icc_projection_cache.lock_or_recover().get(&key).cloned() {
+            return hit;
+        }
+        let built = build().map(Arc::new);
+        self.icc_projection_cache.lock_or_recover().insert(key, built.clone());
+        built
+    }
+
     /// Return all extraction warnings accumulated since this document was opened.
     ///
     /// Warnings are recorded when silent fallbacks occur during text extraction
@@ -1669,6 +1722,19 @@ fn first_in_use_uncompressed(xref: &crate::xref::CrossRefTable) -> Option<Object
 /// IRS forms, and the CJK traffic-volume grid all stay well below both
 /// bars.
 pub(crate) fn looks_like_prose_table(table: &crate::structure::Table) -> bool {
+    prose_table_signals(table, true)
+}
+
+/// [`looks_like_prose_table`] without the lowercase-start signal, for a grid whose cells
+/// painted rules close on all four sides. That signal reads a column boundary that fell
+/// mid-clause; a rule drawn at every cell edge is a boundary the producer set, so a value
+/// such as `ca. 6 Wochen` is a cell, not a continuation fragment (#3903). The sentence-tail
+/// and leader signals still apply.
+pub(crate) fn looks_like_prose_closed_grid(table: &crate::structure::Table) -> bool {
+    prose_table_signals(table, false)
+}
+
+fn prose_table_signals(table: &crate::structure::Table, count_lower_starts: bool) -> bool {
     let mut total = 0usize;
     let mut sentence_tails = 0usize;
     let mut lower_starts = 0usize;
@@ -1685,7 +1751,8 @@ pub(crate) fn looks_like_prose_table(table: &crate::structure::Table) -> bool {
             {
                 sentence_tails += 1;
             }
-            if let Some(first) = trimmed.chars().next()
+            if count_lower_starts
+                && let Some(first) = trimmed.chars().next()
                 && first.is_ascii_lowercase()
             {
                 lower_starts += 1;
@@ -1710,6 +1777,7 @@ pub(crate) fn looks_like_prose_table(table: &crate::structure::Table) -> bool {
     if prose {
         tracing::debug!(
             check = "looks_like_prose_table",
+            count_lower_starts,
             tail_ratio,
             tail_limit = 0.12,
             lower_ratio,
@@ -2067,6 +2135,7 @@ mod image_placements;
 mod images;
 mod key_value_rows;
 mod objects;
+pub(crate) use objects::ResolvedObject;
 mod open;
 mod page_pass_cache;
 mod page_pass_stats;
@@ -2086,7 +2155,7 @@ mod tables;
 pub use crate::extractors::text::{
     MAX_STACK_MEMBERS, StackSpan, script_stack, script_stacks, stack_parents, stack_reading_order,
 };
-pub use extract_api::order_on_script_base_lines;
+pub use extract_api::{RawPageSpans, order_on_script_base_lines};
 pub use key_value_rows::reorder_ltr_key_value_rows;
 pub use picture_text::GlyphsOverPicture;
 mod text_assembly;

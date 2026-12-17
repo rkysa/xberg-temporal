@@ -1006,3 +1006,73 @@ fn object_zero_with_a_header_in_the_file_is_still_recovered() {
         );
     }
 }
+
+#[test]
+fn walking_a_flat_page_tree_to_a_late_page_copies_no_cached_leaf() {
+    let pages: Vec<(&str, &str)> = (0..40).map(|_| ("[0 0 600 800]", "")).collect();
+    let document = PdfDocument::from_bytes(build_pages_pdf(&pages, &[], "", "")).unwrap();
+    document.page_count().unwrap();
+    for index in 0..pages.len() {
+        document.get_page_shared(index).unwrap();
+    }
+    document.page_cache.lock_or_recover().clear();
+    let clones_before = document.cached_object_clone_count();
+
+    document.get_page_shared(pages.len() - 1).unwrap();
+
+    // The catalog read is the one copy a lookup makes; the walk passes 39 leaves before the target.
+    let copies = document.cached_object_clone_count() - clones_before;
+    assert!(copies <= 2, "the walk deep-copied {copies} cached objects");
+}
+
+fn pdf_with_shared_indirect_resources(pages: usize) -> Vec<u8> {
+    let first_page = 4;
+    let kids: String = (0..pages).map(|i| format!("{} 0 R ", first_page + i)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>"),
+        "<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>".to_string(),
+    ];
+    objects.extend(
+        (0..pages).map(|_| "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources 3 0 R >>".to_string()),
+    );
+    pdf_from_objects(&objects)
+}
+
+#[test]
+fn page_resources_shared_returns_the_cached_object_without_copying() {
+    let document = PdfDocument::from_bytes(pdf_with_shared_indirect_resources(3)).unwrap();
+    let first = document.get_page_resources_shared(0).unwrap();
+
+    let second = document.get_page_resources_shared(1).unwrap();
+    let third = document.get_page_resources_shared(2).unwrap();
+
+    assert!(Arc::ptr_eq(&first, &second) && Arc::ptr_eq(&second, &third));
+    assert_eq!(first.as_dict().map(|dict| dict.contains_key("Font")), Some(true));
+    assert!(
+        Arc::strong_count(&first) >= 4,
+        "the cache and three readers hold one allocation"
+    );
+}
+
+#[test]
+fn page_resources_owned_getter_matches_the_shared_one() {
+    let document = PdfDocument::from_bytes(pdf_with_shared_indirect_resources(2)).unwrap();
+    let shared = document.get_page_resources_shared(1).unwrap();
+
+    assert_eq!(document.get_page_resources(1).unwrap(), *shared);
+}
+
+#[test]
+fn page_without_resources_shares_an_empty_dictionary() {
+    let document = PdfDocument::from_bytes(pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+    ]))
+    .unwrap();
+
+    let resources = document.get_page_resources_shared(0).unwrap();
+
+    assert_eq!(resources.as_dict().map(|dict| dict.is_empty()), Some(true));
+}

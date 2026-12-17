@@ -6,6 +6,7 @@
 //! items unchanged. ~keep
 
 use super::*;
+use smallvec::SmallVec;
 
 impl<'doc> TextExtractor<'doc> {
     /// Advance text position for a string (used in TJ array processing).
@@ -207,24 +208,7 @@ impl<'doc> TextExtractor<'doc> {
                         buffer.unicode.push(c);
                     } else {
                         // Rare: multi-char mapping or unmapped byte ~keep
-                        if let Some(s) = font.char_to_unicode(byte as u32) {
-                            if s != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                                for ch in mark_inline_symbol_loss(s, font).chars() {
-                                    if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                        buffer.unicode.push(ch);
-                                    }
-                                }
-                            }
-                        } else {
-                            let fb = fallback_extraction_char_to_unicode(buffer.unmapped_type3, byte as u32);
-                            if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                                for ch in mark_inline_symbol_loss(fb, font).chars() {
-                                    if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                        buffer.unicode.push(ch);
-                                    }
-                                }
-                            }
-                        }
+                        push_unmapped_simple_glyph(&mut buffer.unicode, font, byte as u32, buffer.unmapped_type3);
                     }
                     let glyph_w = width_table[byte as usize] * fs_factor * hs_factor;
                     if buffer.unicode[len_before..].chars().any(|c| !c.is_whitespace()) {
@@ -268,14 +252,14 @@ impl<'doc> TextExtractor<'doc> {
                     if nbytes == 1 && code == 32 {
                         w += ws_hs;
                     }
-                    let letters = font.char_to_unicode(code);
-                    if shows_ink(letters.as_deref()) {
+                    let (ink, letter_count) =
+                        font.with_char_to_unicode(code, |letters| (shows_ink(letters), count_letters(letters)));
+                    if ink {
                         let pen = buffer.accumulated_width + w_sum;
                         buffer.note_ink(pen, glyph_w);
                     }
                     w_sum += w;
                     // One width for each output letter, as in the string-array path. ~keep
-                    let letter_count = letters.as_deref().map_or(1, |s| s.chars().count().max(1));
                     buffer.ligature_tail = letter_count > 1;
                     buffer.push_letter_widths(letter_count, w);
                 }
@@ -457,23 +441,8 @@ impl<'doc> TextExtractor<'doc> {
                     buffer.pullback = 0.0;
                     if c != '\0' {
                         buffer.unicode.push(c);
-                    } else if let Some(s) = font.char_to_unicode(byte as u32) {
-                        if s != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                            for ch in mark_inline_symbol_loss(s, font).chars() {
-                                if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                    buffer.unicode.push(ch);
-                                }
-                            }
-                        }
                     } else {
-                        let fb = fallback_extraction_char_to_unicode(buffer.unmapped_type3, byte as u32);
-                        if fb != "\u{FFFD}" || preserve_unmapped_glyphs() {
-                            for ch in mark_inline_symbol_loss(fb, font).chars() {
-                                if ch >= '\x20' || ch == '\t' || ch == '\n' || ch == '\r' {
-                                    buffer.unicode.push(ch);
-                                }
-                            }
-                        }
+                        push_unmapped_simple_glyph(&mut buffer.unicode, font, byte as u32, buffer.unmapped_type3);
                     }
                     let glyph_w = width_table[byte as usize] * fs_factor * hs_factor;
                     if buffer.unicode[len_before..].chars().any(|c| !c.is_whitespace()) {
@@ -519,20 +488,21 @@ impl<'doc> TextExtractor<'doc> {
                     if nbytes == 1 && code == 32 {
                         w += ws_hs;
                     }
-                    let letters = font.char_to_unicode(code);
-                    if letters.as_deref() == Some(" ") && buffer.absorb_roomless_space(w) {
+                    let (is_space, ink, letter_count) = font.with_char_to_unicode(code, |letters| {
+                        (letters == Some(" "), shows_ink(letters), count_letters(letters))
+                    });
+                    if is_space && buffer.absorb_roomless_space(w) {
                         buffer.append(&text[kept_from..offset])?;
                         kept_from = offset + nbytes;
                         offset = kept_from;
                         w_sum += w;
                         continue;
                     }
-                    if shows_ink(letters.as_deref()) {
+                    if ink {
                         let pen = buffer.accumulated_width + w_sum;
                         buffer.note_ink(pen, glyph_w);
                     }
                     buffer.pullback = 0.0;
-                    let letter_count = letters.as_deref().map_or(1, |s| s.chars().count().max(1));
                     buffer.ligature_tail = letter_count > 1;
                     offset += nbytes;
                     w_sum += w;
@@ -953,7 +923,7 @@ impl<'doc> TextExtractor<'doc> {
 
             // RTL visual-order detection for the Tj-span
             // path, via the shared `apply_rtl_verdict` decision point
-            // (also used by `flush_tj_buffer` and `cluster_to_span`) —
+            // (also used by `flush_tj_buffer`) —
             // geometric detector when `char_widths` give us per-char x,
             // falling back to the coarse `accumulated_width > 0`
             // heuristic only when ambiguous. ~keep
@@ -1102,14 +1072,7 @@ impl<'doc> TextExtractor<'doc> {
             let state = self.state_stack.current();
             let text_matrix = state.text_matrix;
 
-            let unicode_string = if let Some(font) = font {
-                font.char_to_unicode(char_code)
-                    .unwrap_or_else(|| fallback_extraction_char_to_unicode(unmapped_type3, char_code))
-            } else if char_code < 256 && (char_code as u8).is_ascii() {
-                (char_code as u8 as char).to_string()
-            } else {
-                "?".to_string()
-            };
+            let glyph = GlyphText::decode(font, char_code, unmapped_type3);
 
             let text_pos = text_matrix.transform_point(0.0, 0.0);
             let pos = ctm.transform_point(text_pos.x, text_pos.y);
@@ -1185,14 +1148,7 @@ impl<'doc> TextExtractor<'doc> {
             let final_matrix = ctm.multiply(&text_matrix);
             let rotation_degrees = final_matrix.b.atan2(final_matrix.a).to_degrees();
 
-            // Guard against malformed fonts ~keep
-            let unicode_string = if unicode_string.chars().count() > 8 {
-                unicode_string.chars().next().unwrap_or('?').to_string()
-            } else {
-                unicode_string
-            };
-
-            let char_count = unicode_string.chars().count();
+            let char_count = glyph.chars.len();
             let char_width_device = if char_count > 0 {
                 glyph_width_device_space / char_count as f32
             } else {
@@ -1214,7 +1170,7 @@ impl<'doc> TextExtractor<'doc> {
             };
 
             let mut dropped_roomless = false;
-            for (char_index, unicode_char) in unicode_string.chars().enumerate() {
+            for (char_index, unicode_char) in glyph.chars.iter().copied().enumerate() {
                 let should_skip = unicode_char == '\0'
                     || (unicode_char.is_control()
                         && unicode_char != '\t'
@@ -1292,15 +1248,56 @@ impl<'doc> TextExtractor<'doc> {
     }
 }
 
-/// How many letters a Type0 code yields, at least one. ~keep
+/// The most chars one glyph contributes to the extracted text.
+const MAX_GLYPH_CHARS: usize = 8;
+
+/// The decoded text of one glyph, held inline so the glyph path allocates nothing per glyph.
+struct GlyphText {
+    chars: SmallVec<[char; MAX_GLYPH_CHARS]>,
+}
+
+impl GlyphText {
+    /// A longer decode comes from a malformed font and keeps only its first char. ~keep
+    fn from_str(text: &str) -> Self {
+        let mut chars = SmallVec::new();
+        for ch in text.chars() {
+            if chars.len() == MAX_GLYPH_CHARS {
+                chars.clear();
+                chars.push(text.chars().next().unwrap_or('?'));
+                break;
+            }
+            chars.push(ch);
+        }
+        Self { chars }
+    }
+
+    fn decode(font: Option<&FontInfo>, char_code: u32, unmapped_type3: bool) -> Self {
+        match font {
+            Some(font) => font.with_char_to_unicode(char_code, |mapped| match mapped {
+                Some(text) => Self::from_str(text),
+                None => with_fallback_extraction_char_to_unicode(unmapped_type3, char_code, Self::from_str),
+            }),
+            None if char_code < 256 && (char_code as u8).is_ascii() => {
+                Self::from_str(char::from(char_code as u8).encode_utf8(&mut [0u8; 4]))
+            }
+            None => Self::from_str("?"),
+        }
+    }
+}
+
 /// Whether a glyph whose code the font maps to `letters` puts ink on the page: it maps to a letter
 /// that is not whitespace, or to nothing, which the decoder shows as a replacement character. ~keep
 fn shows_ink(letters: Option<&str>) -> bool {
     letters.is_none_or(|letters| letters.chars().any(|c| !c.is_whitespace()))
 }
 
+fn count_letters(letters: Option<&str>) -> usize {
+    letters.map_or(1, |s| s.chars().count().max(1))
+}
+
+/// How many letters a Type0 code yields, at least one. ~keep
 fn letter_count_of(font: &FontInfo, code: u32) -> usize {
-    font.char_to_unicode(code).map_or(1, |s| s.chars().count().max(1))
+    font.with_char_to_unicode(code, count_letters)
 }
 
 /// The codes a shown string holds, segmented as `decode_text_to_unicode` segments them, so the
@@ -1328,5 +1325,28 @@ impl Iterator for ShownCodes<'_> {
             Self::Fixed(codes) => codes.next(),
             Self::Utf8(codes) => codes.next(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_type0_code_that_maps_to_the_empty_string_counts_one_letter() {
+        let font = super::super::tests::utf8_cmap_advance::type0_font_with_space_empty_and_letter();
+        assert_eq!(letter_count_of(&font, 0x0002), 1);
+        assert_eq!(letter_count_of(&font, 0x0003), 1);
+        assert_eq!(count_letters(Some("")), 1);
+        assert_eq!(count_letters(Some("ffi")), 3);
+        assert_eq!(count_letters(None), 1);
+    }
+
+    #[test]
+    fn only_a_non_whitespace_or_unmapped_glyph_shows_ink() {
+        assert!(!shows_ink(Some(" ")));
+        assert!(!shows_ink(Some("")));
+        assert!(shows_ink(Some("A")));
+        assert!(shows_ink(None));
     }
 }

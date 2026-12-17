@@ -51,6 +51,9 @@ impl FormPathBudget {
 
 impl PdfDocument {
     /// Inspect only a bounded page-local stream before materializing its vector paths.
+    ///
+    /// The page stream must fit `byte_limit`. The form streams read for it share one `byte_limit` between
+    /// them, and each stream, page or form, gets the full `operator_limit`.
     #[doc(hidden)]
     pub fn extract_bounded_page_local_paths(
         &self,
@@ -58,45 +61,130 @@ impl PdfDocument {
         byte_limit: usize,
         operator_limit: usize,
     ) -> Result<Vec<crate::elements::PathContent>> {
+        if !self.bounded_page_local_read_passes(page_index, byte_limit, operator_limit)? {
+            return Ok(Vec::new());
+        }
+        self.extract_paths(page_index)
+    }
+
+    /// Whether the read of [`Self::extract_bounded_page_local_paths`] accepts the page: the strict scan of
+    /// the page stream and its forms under the same limits, without building a path. The outline check
+    /// runs it only on a page whose filled paths already show rows of outlined text. ~keep
+    #[doc(hidden)]
+    pub fn bounded_page_local_read_passes(
+        &self,
+        page_index: usize,
+        byte_limit: usize,
+        operator_limit: usize,
+    ) -> Result<bool> {
         use crate::content::Operator;
         use crate::content::parser::visit_complete_content_stream;
 
         let content = self.cached_page_content(page_index)?;
         if content.len() > byte_limit {
-            return Ok(Vec::new());
+            return Ok(false);
         }
         let mut has_curve = false;
         let mut page_resources = None;
+        // Each form is read once. All form streams together stay inside one byte limit; each form stream
+        // gets the full operator limit. ~keep
+        let mut form_verdicts: HashMap<String, bool> = HashMap::new();
+        let mut form_bytes_left = byte_limit;
         let supported = visit_complete_content_stream(&content, operator_limit, |op| {
             has_curve |= matches!(
                 op,
                 Operator::CurveTo { .. } | Operator::CurveToV { .. } | Operator::CurveToY { .. }
             );
             match op {
-                // An image paints no path, so the page-local paths stay complete; a form may hold paths. ~keep
+                // An image paints no path, so the page-local paths stay complete. A form that paints
+                // nothing, such as a running header, leaves them complete too. ~keep
                 Operator::Do { name } => page_resources
-                    .get_or_insert_with(|| self.get_page_resources(page_index).ok())
+                    .get_or_insert_with(|| self.get_page_resources_shared(page_index).ok())
                     .as_ref()
-                    .is_some_and(|resources| self.is_image_xobject(resources, &name)),
+                    .is_some_and(|resources| {
+                        self.is_image_xobject(resources, &name)
+                            || *form_verdicts.entry(name.clone()).or_insert_with(|| {
+                                self.is_paint_free_form(resources, &name, &mut form_bytes_left, operator_limit)
+                            })
+                    }),
                 Operator::InlineImage { .. } | Operator::ClipNonZero | Operator::ClipEvenOdd => false,
                 _ => true,
             }
         });
-        if !matches!(supported, Ok(true)) || !has_curve {
-            return Ok(Vec::new());
-        }
-        self.extract_paths(page_index)
+        Ok(matches!(supported, Ok(true)) && has_curve)
     }
 
-    pub(super) fn is_image_xobject(&self, resources: &crate::object::Object, name: &str) -> bool {
-        let xobject = resources
+    /// Whether the named XObject is a Form whose own stream paints no path, shading, image or
+    /// nested XObject, so that painting it adds nothing to the page's vector paths.
+    fn is_paint_free_form(
+        &self,
+        resources: &crate::object::Object,
+        name: &str,
+        bytes_left: &mut usize,
+        operator_limit: usize,
+    ) -> bool {
+        use crate::content::Operator;
+        use crate::content::parser::visit_complete_content_stream;
+
+        let Some(entry) = resources
             .as_dict()
             .and_then(|resources| resources.get("XObject"))
             .and_then(|xobjects| self.deref_object(xobjects))
-            .and_then(|xobjects| xobjects.as_dict()?.get(name).and_then(|entry| self.deref_object(entry)));
+            .and_then(|xobjects| xobjects.as_dict()?.get(name).cloned())
+        else {
+            return false;
+        };
+        let Some(reference) = entry.as_reference() else {
+            return false;
+        };
+        let Ok(form) = self.load_object(reference) else {
+            return false;
+        };
+        let is_form = matches!(
+            form,
+            crate::object::Object::Stream { ref dict, .. }
+                if dict.get("Subtype").and_then(|subtype| subtype.as_name()) == Some("Form")
+        );
+        if !is_form {
+            return false;
+        }
+        let Ok(data) = self.decode_form_stream_with_limit(&form, reference, *bytes_left) else {
+            return false;
+        };
+        // The decode refuses a stream longer than the bytes left, so this never saturates; the guard keeps
+        // the budget from wrapping if that decode ever returns more. ~keep
+        *bytes_left = bytes_left.saturating_sub(data.len());
         matches!(
-            xobject,
-            Some(crate::object::Object::Stream { ref dict, .. })
+            visit_complete_content_stream(&data, operator_limit, |op| !matches!(
+                op,
+                Operator::Stroke
+                    | Operator::CloseStroke
+                    | Operator::Fill
+                    | Operator::FillEvenOdd
+                    | Operator::CloseFillStroke
+                    | Operator::FillStroke
+                    | Operator::FillStrokeEvenOdd
+                    | Operator::CloseFillStrokeEvenOdd
+                    | Operator::PaintShading { .. }
+                    | Operator::InlineImage { .. }
+                    | Operator::Do { .. }
+            )),
+            Ok(true)
+        )
+    }
+
+    pub(super) fn is_image_xobject(&self, resources: &crate::object::Object, name: &str) -> bool {
+        let xobjects = resources
+            .as_dict()
+            .and_then(|resources| resources.get("XObject"))
+            .and_then(|xobjects| self.deref_object(xobjects));
+        let xobject = xobjects
+            .as_deref()
+            .and_then(|xobjects| xobjects.as_dict()?.get(name))
+            .and_then(|entry| self.deref_object(entry));
+        matches!(
+            xobject.as_deref(),
+            Some(crate::object::Object::Stream { dict, .. })
                 if dict.get("Subtype").and_then(|subtype| subtype.as_name()) == Some("Image")
         )
     }
@@ -159,8 +247,44 @@ impl PdfDocument {
     pub(super) fn walk_page_paths(
         &self,
         page_index: usize,
+        form_budget: FormPathBudget,
+        bottom_pagination: Option<&mut BottomPaginationSeparators>,
+    ) -> Result<Vec<crate::elements::PathContent>> {
+        self.walk_page_paths_kept(page_index, form_budget, bottom_pagination, false)
+    }
+
+    /// The filled paths of the page, as [`Self::extract_paths`] builds them, in one read of the page
+    /// stream with the fast path parser. A path painted without a visible fill is dropped as soon as it
+    /// is painted, and the read gives no paths at all for a page stream longer than `byte_limit` or at
+    /// the first clip or inline image of the page stream, which [`Self::bounded_page_local_read_passes`]
+    /// refuses too. Forms are read under the page budget of [`Self::extract_paths`]. ~keep
+    #[doc(hidden)]
+    pub fn extract_bounded_page_filled_paths(
+        &self,
+        page_index: usize,
+        byte_limit: usize,
+    ) -> Result<Vec<crate::elements::PathContent>> {
+        if self.cached_page_content(page_index)?.len() > byte_limit {
+            return Ok(Vec::new());
+        }
+        self.walk_page_paths_kept(
+            page_index,
+            FormPathBudget::new(
+                MAX_FORM_VISITS_PER_PAGE,
+                MAX_FORM_BYTES_PER_PAGE,
+                MAX_FORM_OPERATORS_PER_PAGE,
+            ),
+            None,
+            true,
+        )
+    }
+
+    fn walk_page_paths_kept(
+        &self,
+        page_index: usize,
         mut form_budget: FormPathBudget,
         mut bottom_pagination: Option<&mut BottomPaginationSeparators>,
+        fills_only: bool,
     ) -> Result<Vec<crate::elements::PathContent>> {
         let _warnings = self.warning_scope();
         use crate::content::Operator;
@@ -169,7 +293,7 @@ impl PdfDocument {
         use crate::layout::Color;
         use std::ops::ControlFlow;
 
-        let page = self.get_page(page_index)?;
+        let page = self.get_page_shared(page_index)?;
         let page_dict = page.as_dict().ok_or_else(|| Error::ParseError {
             offset: 0,
             reason: "Page is not a dictionary".to_string(),
@@ -201,20 +325,33 @@ impl PdfDocument {
         };
 
         let mut extractor = PathExtractor::new();
+        if fills_only {
+            extractor.keep_fills_only();
+        }
+        let mut refused = false;
         let mut state_stack = PathGraphicsStateStack::new();
 
         if let Some(resources) = page_dict.get("Resources") {
             let resolved_resources = if let Some(ref_obj) = resources.as_reference() {
-                self.load_object(ref_obj)?
+                self.load_object_shared(ref_obj)?
             } else {
-                resources.clone()
+                std::sync::Arc::new(resources.clone())
             };
-            extractor.set_resources(resolved_resources);
+            extractor.set_shared_resources(resolved_resources);
         }
 
         let mut apply = |op: Operator| -> ControlFlow<Error> {
             if let Some(evidence) = bottom_pagination.as_deref_mut() {
                 evidence.observe(&op, &extractor);
+            }
+            if fills_only
+                && matches!(
+                    op,
+                    Operator::InlineImage { .. } | Operator::ClipNonZero | Operator::ClipEvenOdd
+                )
+            {
+                refused = true;
+                return ControlFlow::Break(Error::LayoutAnalysis("bounded path read refused".into()));
             }
             match op {
                 Operator::SaveState => {
@@ -399,7 +536,7 @@ impl PdfDocument {
             (None, None) => ControlFlow::Continue(()),
         };
         if let ControlFlow::Break(error) = flow {
-            return Err(error);
+            return if refused { Ok(Vec::new()) } else { Err(error) };
         }
 
         Ok(extractor.finish())
@@ -476,7 +613,7 @@ impl PdfDocument {
                 Some(entries) => entries
                     .iter()
                     .find_map(|e| self.deref_object(e).filter(|o| o.as_dict().is_some())),
-                None => Some(ocgs.clone()),
+                None => Some(ResolvedObject::Direct(&ocgs)),
             };
             return self.read_oc_name(first_ocg?.as_dict()?, depth - 1);
         }
@@ -504,7 +641,7 @@ impl PdfDocument {
         }
         extractor.extgstate_container(
             |reference| self.path_reference_available(reference),
-            |reference| self.load_object(reference),
+            |reference| self.load_object_shared(reference),
         );
         let parsed = self.resolve_path_extgstate(name, extractor);
         extractor.cache_path_extgstate(name, parsed);
@@ -558,11 +695,8 @@ impl PdfDocument {
     /// Dereference one level of indirection, loading the target object;
     /// pass direct objects through unchanged. `None` if a reference fails to
     /// load — callers treat that as "unresolvable, leave unlabelled".
-    pub(super) fn deref_object(&self, obj: &crate::object::Object) -> Option<crate::object::Object> {
-        match obj.as_reference() {
-            Some(r) => self.load_object(r).ok(),
-            None => Some(obj.clone()),
-        }
+    pub(super) fn deref_object<'a>(&self, obj: &'a crate::object::Object) -> Option<ResolvedObject<'a>> {
+        self.resolve_borrowed(obj).ok()
     }
 
     /// Extract rectangles from a page.
@@ -609,7 +743,7 @@ impl PdfDocument {
         use crate::extractors::paths::FillRule;
         use crate::layout::Color;
 
-        let xobject_ref = match extractor.resolve_xobject_ref(name, |ref_obj| self.load_object(ref_obj)) {
+        let xobject_ref = match extractor.resolve_xobject_ref(name, |ref_obj| self.load_object_shared(ref_obj)) {
             Some(r) => r,
             None => return Ok(()),
         };
@@ -619,7 +753,7 @@ impl PdfDocument {
         }
         extractor.push_xobject(xobject_ref);
 
-        let xobject = match self.load_object(xobject_ref) {
+        let xobject = match self.load_object_shared(xobject_ref) {
             Ok(obj) => obj,
             Err(e) => {
                 extractor.pop_xobject_failed();
@@ -747,9 +881,10 @@ impl PdfDocument {
         // (O(N!) traversals and unbounded path accumulation). ~keep
         let saved_scope = if let Some(xobj_resources) = xobject_dict.get("Resources") {
             let resolved = if let Some(res_ref) = xobj_resources.as_reference() {
-                self.load_object(res_ref).unwrap_or_else(|_| xobj_resources.clone())
+                self.load_object_shared(res_ref)
+                    .unwrap_or_else(|_| std::sync::Arc::new(xobj_resources.clone()))
             } else {
-                xobj_resources.clone()
+                std::sync::Arc::new(xobj_resources.clone())
             };
             Some(extractor.swap_resources(Some(resolved)))
         } else {
@@ -989,16 +1124,17 @@ struct PathStateResolver<'a> {
 }
 
 impl crate::rendering::ext_gstate::ObjectResolver for PathStateResolver<'_> {
-    fn resolve_object(&self, obj: &Object) -> Result<Object> {
+    fn resolve_object<'a>(&self, obj: &'a Object) -> Result<ResolvedObject<'a>> {
         let Some(reference) = obj.as_reference() else {
-            return Ok(obj.clone());
+            return Ok(ResolvedObject::Direct(obj));
         };
         self.extractor
             .load_path_object(
                 reference,
                 |reference| self.doc.path_reference_available(reference),
-                |reference| self.doc.load_object(reference),
+                |reference| self.doc.load_object_shared(reference),
             )
+            .map(ResolvedObject::Shared)
             .ok_or_else(|| Error::ParseError {
                 offset: 0,
                 reason: "ExtGState reference could not be loaded".to_string(),

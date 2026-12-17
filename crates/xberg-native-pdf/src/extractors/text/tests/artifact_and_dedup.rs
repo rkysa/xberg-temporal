@@ -148,7 +148,7 @@ fn test_placed_pdf_kept_when_it_is_the_whole_page_body() {
     let body = "(This is the full article body typeset inside a placed PDF region) Tj\n".repeat(20);
     let stream = format!("/PlacedPDF BMC\nBT\n{body}ET\nEMC\nBT (Journal vol 1) Tj ET\n");
     assert!(
-        TextExtractor::placed_pdf_text_dominates(stream.as_bytes()),
+        TextExtractor::placed_pdf_text_dominates(stream.as_bytes()) == Some(true),
         "whole-body /PlacedPDF must be KEPT (not suppressed)"
     );
 }
@@ -161,7 +161,7 @@ fn test_placed_pdf_suppressed_when_minority_overlay() {
     let outside = "(Real published paragraph of the article that lives outside the placed region) Tj\n".repeat(20);
     let stream = format!("BT\n{outside}ET\n/PlacedPDF BMC\nBT (draft galley) Tj ET\nEMC\n");
     assert!(
-        !TextExtractor::placed_pdf_text_dominates(stream.as_bytes()),
+        TextExtractor::placed_pdf_text_dominates(stream.as_bytes()) == Some(false),
         "minority-overlay /PlacedPDF must stay suppressed"
     );
 }
@@ -171,7 +171,7 @@ fn test_placed_pdf_coverage_noop_without_tag() {
     // No /PlacedPDF tag anywhere: the pre-scan must short-circuit to false
     // (keep the default suppression state; pay nothing for ordinary pages). ~keep
     let stream = b"BT (ordinary single column page of text) Tj ET\n";
-    assert!(!TextExtractor::placed_pdf_text_dominates(stream));
+    assert_eq!(TextExtractor::placed_pdf_text_dominates(stream), Some(false));
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn test_placed_pdf_kept_when_unique_body_amid_comparable_outside() {
     let outside = "(square footage residence penthouse skyline waterfront) Tj\n".repeat(35);
     let stream = format!("BT\n{outside}ET\n/PlacedPDF /MC0 BDC\nBT\n{placed}ET\nEMC\n");
     assert!(
-        TextExtractor::placed_pdf_text_dominates(stream.as_bytes()),
+        TextExtractor::placed_pdf_text_dominates(stream.as_bytes()) == Some(true),
         "unique placed body amid comparable outside text must be KEPT"
     );
 }
@@ -200,9 +200,19 @@ fn test_placed_pdf_suppressed_when_large_duplicate_overlay() {
     let body = "(the published paragraph of the real article body content) Tj\n".repeat(30);
     let stream = format!("BT\n{body}ET\n/PlacedPDF /MC0 BDC\nBT\n{body}ET\nEMC\n");
     assert!(
-        !TextExtractor::placed_pdf_text_dominates(stream.as_bytes()),
+        TextExtractor::placed_pdf_text_dominates(stream.as_bytes()) == Some(false),
         "a full-size placed DUPLICATE of the outside text must stay suppressed"
     );
+}
+
+#[test]
+fn test_placed_pdf_encoded_operands_leave_the_verdict_to_decoded_text() {
+    // Gate 3 with placed operands of two-byte codes: no ASCII word forms, so the
+    // raw bytes cannot show a copy or a unique body (#3921). ~keep
+    let placed = "<0110011101200112011301140120> Tj\n".repeat(60);
+    let outside = "(square footage residence penthouse skyline waterfront) Tj\n".repeat(35);
+    let stream = format!("BT\n{outside}ET\n/PlacedPDF BMC\nBT\n{placed}ET\nEMC\n");
+    assert_eq!(TextExtractor::placed_pdf_text_dominates(stream.as_bytes()), None);
 }
 
 #[test]
@@ -1022,4 +1032,36 @@ fn test_deduplicate_remembers_recent_positions_past_the_history_limit() {
         41,
         "the second copy of the latest position is dropped"
     );
+}
+
+/// A quarter-turned glyph: the content check's bar along Y is 0.53 pt, so spans 0.99 pt apart on one
+/// rounded baseline are duplicates only to the geometric check.
+fn vertical_glyph(text: &str, x: f32, y: f32, sequence: usize) -> TextSpan {
+    dedup_span(text, Rect::new(x, y, 8.0, 1.776), 90.0, sequence)
+}
+
+#[test]
+fn test_deduplicate_geometric_check_drops_a_repeat_of_the_last_kept_span() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        vertical_glyph("a", 200.0, 500.0, 0),
+        vertical_glyph("l", 100.0, 299.5, 1),
+        vertical_glyph("l", 100.5, 300.49, 2),
+    ];
+    extractor.deduplicate_overlapping_spans();
+    let texts: Vec<&str> = extractor.spans.iter().map(|span| span.text.as_str()).collect();
+    assert_eq!(texts, ["a", "l"], "the repeat of the last kept span is a duplicate");
+}
+
+#[test]
+fn test_deduplicate_geometric_check_keeps_a_repeat_of_an_earlier_span_after_another_span() {
+    let mut extractor = TextExtractor::new();
+    extractor.spans = vec![
+        vertical_glyph("l", 100.0, 299.5, 0),
+        vertical_glyph("m", 100.5, 300.49, 1),
+        vertical_glyph("l", 101.0, 300.49, 2),
+    ];
+    extractor.deduplicate_overlapping_spans();
+    let texts: Vec<&str> = extractor.spans.iter().map(|span| span.text.as_str()).collect();
+    assert_eq!(texts, ["l", "m", "l"], "only the last kept span's text counts");
 }
