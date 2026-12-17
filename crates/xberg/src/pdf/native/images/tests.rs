@@ -606,7 +606,7 @@ fn separation_black_images_extract_with_tint_zero_as_paper() {
     for dct in [false, true] {
         let mut doc = crate::pdf::native::NativeDocument::open_bytes(&separation_black_pdf(dct)).expect("open PDF");
         let (images, warnings) =
-            extract_images_with_data(&mut doc, false, None, None, &std::collections::HashMap::new())
+            extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
                 .expect("extraction must not error");
         assert!(warnings.is_empty(), "dct={dct}: {warnings:?}");
         assert_eq!(images.len(), 1, "dct={dct}");
@@ -631,7 +631,7 @@ fn devicen_and_indexed_separation_images_extract_with_tint_zero_as_paper() {
         let mut doc =
             crate::pdf::native::NativeDocument::open_bytes(&single_image_pdf(color_space, dct)).expect("open PDF");
         let (images, warnings) =
-            extract_images_with_data(&mut doc, false, None, None, &std::collections::HashMap::new())
+            extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
                 .expect("extraction must not error");
         assert!(warnings.is_empty(), "{color_space} dct={dct}: {warnings:?}");
         assert_eq!(images.len(), 1, "{color_space} dct={dct}");
@@ -662,7 +662,7 @@ fn an_identity_process_ink_devicen_jpeg_passes_through() {
         function.as_bytes(),
     );
     let mut doc = crate::pdf::native::NativeDocument::open_bytes(&pdf).expect("open PDF");
-    let (images, warnings) = extract_images_with_data(&mut doc, false, None, None, &std::collections::HashMap::new())
+    let (images, warnings) = extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
         .expect("extraction must not error");
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(images.len(), 1);
@@ -714,7 +714,7 @@ fn image_dict(width: u32, height: u32, color_space: &str, extra: &str) -> String
 fn extract_both_paths(pdf: &[u8], limit: u32) -> [Vec<crate::types::ExtractedImage>; 2] {
     [None, Some(limit)].map(|max_images_per_page| {
         let mut doc = NativeDocument::open_bytes(pdf).expect("open synthetic PDF");
-        extract_images_with_data(&mut doc, false, max_images_per_page, None, &Default::default())
+        extract_images_with_data(&mut doc, max_images_per_page, None, &Default::default())
             .expect("extract images")
             .0
     })
@@ -838,7 +838,7 @@ fn skipped_full_page_image_does_not_list_its_soft_mask() {
     // A one-point page makes the painted image cover all of it.
     let candidates = std::collections::HashMap::from([(1, (1.0, 1.0))]);
 
-    let (images, _) = extract_images_with_data(&mut doc, false, None, None, &candidates).expect("extract images");
+    let (images, _) = extract_images_with_data(&mut doc, None, None, &candidates).expect("extract images");
 
     let formats: Vec<&str> = images.iter().map(|image| image.format.as_ref()).collect();
     assert_eq!(formats, ["skipped"]);

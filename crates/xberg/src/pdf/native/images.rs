@@ -436,7 +436,7 @@ pub(crate) fn page_ocr_fallback_image_bytes(
         {
             continue;
         }
-        match crate::core::config::concurrency::run_parallel(|| handle.decode()) {
+        match handle.decode() {
             Ok(img) => match encode_decoded_image(img) {
                 Ok(EncodedImage::Jpeg(bytes)) => out.push(PageFallbackImage {
                     bytes,
@@ -685,7 +685,6 @@ fn image_outcome_from_decoded(
 /// `Vec<ProcessingWarning>` describing any images that were skipped.
 pub(crate) fn extract_images_with_data(
     doc: &mut NativeDocument,
-    truncated: bool,
     max_images_per_page: Option<u32>,
     cancel_token: Option<&CancellationToken>,
     ocr_skip_candidate_pages: &std::collections::HashMap<u32, (f64, f64)>,
@@ -708,7 +707,7 @@ pub(crate) fn extract_images_with_data(
     // Tagged-PDF `/Alt` text for `Figure` structure elements, keyed by 0-based page
     // index (issue #62). Empty for the (common) untagged-PDF case. It needs `&mut`, so
     // it runs before the page pass reborrows the document as a shared reference. ~keep
-    let alt_text_by_page = super::hierarchy::extract_figure_alt_text_by_page(doc, page_count, truncated);
+    let alt_text_by_page = super::hierarchy::extract_figure_alt_text_by_page(doc);
     let doc: &NativeDocument = doc;
 
     let per_page = extract_all_page_images(
@@ -779,7 +778,6 @@ fn extract_all_page_images(
     // `pdf/structure/pipeline.rs`. ~keep
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use crate::core::config::concurrency::ForkSafeCollect as _;
         use rayon::prelude::*;
         let context = crate::core::worker_context::WorkerContext::capture();
         (0..page_count)
@@ -796,7 +794,7 @@ fn extract_all_page_images(
                     )
                 })
             })
-            .fork_safe_collect()
+            .collect()
     }
     #[cfg(target_arch = "wasm32")]
     {

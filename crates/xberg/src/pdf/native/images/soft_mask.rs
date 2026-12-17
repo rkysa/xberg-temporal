@@ -18,26 +18,24 @@ pub(super) fn decode_handle(
     page_number: u32,
     alt_text: Option<String>,
 ) -> Option<DecodedHandle> {
-    crate::core::config::concurrency::run_parallel(|| {
-        let image = match handle.decode() {
-            Ok(image) => image,
-            Err(error) => {
-                tracing::debug!(page = page_idx, "image decompression failed: {error}");
-                return None;
-            }
-        };
-        let soft_mask = handle.apply_soft_mask(&image).unwrap_or_else(|error| {
-            tracing::debug!(page = page_idx, "soft mask could not be applied: {error}");
-            None
-        });
-        let soft_mask_applied = soft_mask.is_some();
-        let outcome = image_outcome_from_decoded(image, soft_mask, page_number, alt_text).map(|mut extracted| {
-            extracted.is_mask = handle.is_mask();
-            extracted
-        });
-        Some(DecodedHandle {
-            outcome,
-            soft_mask_applied,
-        })
+    let image = match handle.decode() {
+        Ok(image) => image,
+        Err(error) => {
+            tracing::debug!(page = page_idx, "image decompression failed: {error}");
+            return None;
+        }
+    };
+    let soft_mask = handle.apply_soft_mask(&image).unwrap_or_else(|error| {
+        tracing::debug!(page = page_idx, "soft mask could not be applied: {error}");
+        None
+    });
+    let soft_mask_applied = soft_mask.is_some();
+    let outcome = image_outcome_from_decoded(image, soft_mask, page_number, alt_text).map(|mut extracted| {
+        extracted.is_mask = handle.is_mask();
+        extracted
+    });
+    Some(DecodedHandle {
+        outcome,
+        soft_mask_applied,
     })
 }
