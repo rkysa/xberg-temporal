@@ -389,6 +389,7 @@ impl RendererRegistry {
         name == "html" && self.renderers.get(name).is_some_and(|entry| entry.internal.is_some())
     }
 
+    #[cfg_attr(not(all(feature = "ocr", feature = "tokio-runtime")), allow(dead_code))]
     pub(crate) fn is_registered(&self, name: &str) -> bool {
         self.renderers.contains_key(name)
     }

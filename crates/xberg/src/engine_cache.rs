@@ -56,6 +56,7 @@ impl<K: Hash + Eq + Clone, V> EngineCache<K, V> {
 
     /// Keep `engine` under `key`, replacing any resident one.
     #[cfg(all(test, feature = "chunking-tokenizers"))]
+    #[allow(dead_code)]
     pub(crate) fn insert(&self, key: K, engine: Arc<V>) {
         self.write().put(key, engine);
     }

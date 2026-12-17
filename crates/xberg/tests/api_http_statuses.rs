@@ -81,6 +81,7 @@ fn post(path: &str) -> Request<Body> {
 }
 
 #[tokio::test]
+#[ignore = "requires a configured Temporal server in xberg-temporal (local in-process async jobs are removed)"]
 async fn failed_async_job_still_returns_200_with_the_error_recorded() {
     register_document_extractor(std::sync::Arc::new(FailingExtractor)).expect("test extractor registered");
     let _registration = Registered;
