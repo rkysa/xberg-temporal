@@ -271,7 +271,7 @@ pub(crate) fn check_cancelled(token: Option<&CancellationToken>) -> crate::Resul
 /// limit is reached. For loops with no partial result to return: the timeout wrapper discards
 /// what such a loop would still produce.
 #[cfg_attr(
-    not(any(feature = "pdf", feature = "formula-recognition", feature = "transcription")),
+    not(any(feature = "formula-recognition", feature = "transcription")),
     allow(dead_code)
 )]
 pub(crate) fn check_stopped(token: Option<&CancellationToken>) -> crate::Result<()> {
