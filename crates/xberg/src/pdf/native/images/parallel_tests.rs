@@ -279,7 +279,6 @@ fn an_image_less_page_yields_no_images_and_leaves_its_neighbour_intact_on_both_p
         let mut doc = crate::pdf::native::NativeDocument::open_bytes(&pdf).expect("the fixture must open");
         let (images, warnings) = extract_images_with_data(
             &mut doc,
-            false,
             max_images_per_page,
             None,
             &std::collections::HashMap::new(),
