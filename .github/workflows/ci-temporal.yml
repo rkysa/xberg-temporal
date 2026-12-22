@@ -17,6 +17,8 @@ jobs:
   checks:
     name: Static Analysis & Tests
     uses: ./.github/workflows/ci-pr.yml
+    with:
+      run_sonarqube: true
     secrets: inherit
 
   docker-build-check:
