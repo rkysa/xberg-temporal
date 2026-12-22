@@ -79,18 +79,15 @@ impl Service<ExtractionRequest> for ExtractionService {
                     }
                 };
                 let res = executor.extract_single(input, &config).await?;
-                res.results
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| {
-                        let msg = res
-                            .errors
-                            .into_iter()
-                            .next()
-                            .map(|e| e.message)
-                            .unwrap_or_else(|| "Temporal workflow returned no extraction result".to_string());
-                        XbergError::Other(msg)
-                    })
+                res.results.into_iter().next().ok_or_else(|| {
+                    let msg = res
+                        .errors
+                        .into_iter()
+                        .next()
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| "Temporal workflow returned no extraction result".to_string());
+                    XbergError::Other(msg)
+                })
             });
         }
 

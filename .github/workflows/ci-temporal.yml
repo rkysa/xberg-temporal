@@ -1,0 +1,58 @@
+name: Temporal Trunk CI
+
+on:
+  push:
+    branches:
+      - temporal
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-temporal-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Static Analysis & Tests
+    uses: ./.github/workflows/ci-pr.yml
+
+  docker-build-check:
+    name: Docker Core Build Check
+    needs: checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build docker/Dockerfile.core (no push, warm cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.core
+          target: fast
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: xberg-temporal:ci-smoke
+          build-args: |
+            XBERG_BUILD_ID=${{ github.sha }}
+            CARGO_BUILD_JOBS=4
+            CMAKE_BUILD_PARALLEL_LEVEL=4
+            CARGO_PROFILE_RELEASE_LTO=thin
+          cache-from: type=gha,scope=docker-core
+          cache-to: type=gha,mode=max,scope=docker-core
+
+      - name: Smoke test built image
+        run: |
+          docker run --rm xberg-temporal:ci-smoke --version
+          docker run --rm xberg-temporal:ci-smoke worker --help >/dev/null

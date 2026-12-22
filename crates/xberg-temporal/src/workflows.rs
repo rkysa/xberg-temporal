@@ -194,12 +194,11 @@ impl DocumentExtractionWorkflow {
                 ingest_opts,
             )
             .await
-            .map_err(|e| {
+            .inspect_err(|e| {
                 ctx.state_mut(|s| {
                     s.progress.stage = WorkflowStage::Failed;
                     s.progress.message = Some(e.to_string());
                 });
-                e
             })?;
 
         ctx.state_mut(|s| {
@@ -255,12 +254,11 @@ impl DocumentExtractionWorkflow {
                         unpack_opts,
                     )
                     .await
-                    .map_err(|e| {
+                    .inspect_err(|e| {
                         ctx.state_mut(|s| {
                             s.progress.stage = WorkflowStage::Failed;
                             s.progress.message = Some(e.to_string());
                         });
-                        e
                     })?;
 
                 // Fan out each archive entry as an independent child DocumentExtractionWorkflow
@@ -366,12 +364,11 @@ impl DocumentExtractionWorkflow {
                         merge_opts,
                     )
                     .await
-                    .map_err(|e| {
+                    .inspect_err(|e| {
                         ctx.state_mut(|s| {
                             s.progress.stage = WorkflowStage::Failed;
                             s.progress.message = Some(e.to_string());
                         });
-                        e
                     })?;
 
                 (merged.snapshot_s3_key, false, Vec::new())
@@ -459,12 +456,11 @@ impl DocumentExtractionWorkflow {
                         extract_opts,
                     )
                     .await
-                    .map_err(|e| {
+                    .inspect_err(|e| {
                         ctx.state_mut(|s| {
                             s.progress.stage = WorkflowStage::Failed;
                             s.progress.message = Some(e.to_string());
                         });
-                        e
                     })?;
                 (
                     extracted.snapshot_s3_key,
@@ -556,12 +552,11 @@ impl DocumentExtractionWorkflow {
                     img_opts,
                 )
                 .await
-                .map_err(|e| {
+                .inspect_err(|e| {
                     ctx.state_mut(|s| {
                         s.progress.stage = WorkflowStage::Failed;
                         s.progress.message = Some(e.to_string());
                     });
-                    e
                 })?;
             img_out.snapshot_s3_key
         } else {
@@ -592,12 +587,11 @@ impl DocumentExtractionWorkflow {
                 pp_opts,
             )
             .await
-            .map_err(|e| {
+            .inspect_err(|e| {
                 ctx.state_mut(|s| {
                     s.progress.stage = WorkflowStage::Failed;
                     s.progress.message = Some(e.to_string());
                 });
-                e
             })?;
 
         // -------------------------------------------------------------------
@@ -625,12 +619,11 @@ impl DocumentExtractionWorkflow {
                     llm_opts,
                 )
                 .await
-                .map_err(|e| {
+                .inspect_err(|e| {
                     ctx.state_mut(|s| {
                         s.progress.stage = WorkflowStage::Failed;
                         s.progress.message = Some(e.to_string());
                     });
-                    e
                 })?;
             Some(llm_out.llm_output_s3_key)
         } else {
@@ -674,12 +667,11 @@ impl DocumentExtractionWorkflow {
                 finalize_opts,
             )
             .await
-            .map_err(|e| {
+            .inspect_err(|e| {
                 ctx.state_mut(|s| {
                     s.progress.stage = WorkflowStage::Failed;
                     s.progress.message = Some(e.to_string());
                 });
-                e
             })?;
 
         ctx.state_mut(|s| {
@@ -940,12 +932,11 @@ impl UrlIngestionWorkflow {
                 fetch_opts,
             )
             .await
-            .map_err(|e| {
+            .inspect_err(|e| {
                 ctx.state_mut(|s| {
                     s.progress.stage = WorkflowStage::Failed;
                     s.progress.message = Some(e.to_string());
                 });
-                e
             })?;
 
         ctx.state_mut(|s| s.progress.stage = WorkflowStage::Extracting);
@@ -1048,12 +1039,11 @@ impl UrlIngestionWorkflow {
                 merge_opts,
             )
             .await
-            .map_err(|e| {
+            .inspect_err(|e| {
                 ctx.state_mut(|s| {
                     s.progress.stage = WorkflowStage::Failed;
                     s.progress.message = Some(e.to_string());
                 });
-                e
             })?;
 
         ctx.state_mut(|s| {

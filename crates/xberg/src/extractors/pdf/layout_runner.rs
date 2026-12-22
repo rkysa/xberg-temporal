@@ -672,6 +672,7 @@ impl ChunkedLayout {
 /// Render, detect and assemble every page, in chunks of at most [`LAYOUT_BATCH_CHUNK_SIZE`] pages
 /// that [`ChunkFootprint::fits`] admits. See [`for_each_layout_chunk`] for how chunks form.
 #[cfg(all(feature = "pdf", feature = "layout-detection"))]
+#[allow(clippy::too_many_arguments)]
 fn detect_layout_pages(
     engine: &mut crate::layout::LayoutEngine,
     doc: &xberg_native_pdf::PdfDocument,

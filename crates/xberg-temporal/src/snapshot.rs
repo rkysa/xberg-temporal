@@ -148,7 +148,8 @@ mod tests {
 
         let mut doc = InternalDocument::new("pdf");
         doc.mime_type = "application/pdf".to_string();
-        doc.elements.push(InternalElement::text(ElementKind::Paragraph, "Hello world", 0));
+        doc.elements
+            .push(InternalElement::text(ElementKind::Paragraph, "Hello world", 0));
         doc.uris_dropped = 7;
         doc.ocr_text_pages = vec![1, 3];
         doc.escape_markdown = false;
@@ -198,9 +199,6 @@ mod tests {
         assert!(restored.include_watermarks);
         assert!(restored.table_anchors);
         assert_eq!(restored.page_marker_format.as_deref(), Some("<!-- PAGE {page_num} -->"));
-        assert_eq!(
-            restored.images[0].data.as_ref(),
-            b"\x89PNG\r\n\x1a\nfake-image-payload"
-        );
+        assert_eq!(restored.images[0].data.as_ref(), b"\x89PNG\r\n\x1a\nfake-image-payload");
     }
 }

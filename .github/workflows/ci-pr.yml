@@ -1,0 +1,156 @@
+name: PR CI (Static Analysis & Tests)
+
+on:
+  pull_request:
+    branches:
+      - temporal
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-pr-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_MIN_STACK: "8388608"
+
+jobs:
+  fmt:
+    name: Rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ pkg-config libssl-dev clang nasm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy
+
+      - name: Clippy core & Temporal crates
+        run: |
+          cargo clippy --locked -p xberg-temporal -p xberg-native-pdf -p xberg-libwpd --all-targets -- -D warnings
+
+      - name: Clippy xberg-cli (Temporal + ML + API + MCP features)
+        run: |
+          cargo clippy --locked -p xberg-cli --no-default-features \
+            --features formats,analysis,core-cli,embeddings,html,url-ingestion,liter-llm,candle-vlm-ocr,layout-detection,formula-recognition,chunking-tokenizers,redaction,api,mcp,mcp-http,transcription,ner-onnx \
+            -- -D warnings
+
+  security-audit:
+    name: Cargo Deny (Advisories, Bans, Sources)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories bans sources
+
+  helm-and-docker-lint:
+    name: Helm & Dockerfile Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+
+      - name: Lint & render Helm chart
+        run: |
+          helm lint charts/xberg --strict
+          helm template xberg charts/xberg >/dev/null
+
+      - name: Lint docker/Dockerfile.core
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: docker/Dockerfile.core
+          failure-threshold: error
+
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ pkg-config libssl-dev clang nasm
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test
+
+      - name: Test xberg-temporal
+        run: cargo test --locked -p xberg-temporal --lib
+
+      - name: Test xberg-libwpd
+        run: cargo test --locked -p xberg-libwpd --lib
+
+      - name: Test xberg-native-pdf (rendering, soft-mask, DeviceN, ExtGState)
+        run: cargo test --locked -p xberg-native-pdf --lib -- soft_mask ext_gstate devicen separation
+
+      - name: Test xberg core modules
+        env:
+          CI: "1"
+        run: |
+          cargo test --locked -p xberg --no-default-features \
+            --features formats,analysis,embeddings,html,liter-llm,candle-vlm-ocr,layout-detection,formula-recognition,chunking-tokenizers,redaction,api,mcp,transcription \
+            --lib -- \
+            engine_cache:: \
+            api::readiness:: \
+            api::error:: \
+            model_store:: \
+            mcp::errors:: \
+            core::config::concurrency:: \
+            extractors::security:: \
+            cache::version:: \
+            text::redaction:: \
+            extraction::doctags:: \
+            stopwords:: \
+            text::token_reduction:: \
+            chunking::tokenizer_cache:: \
+            --skip test_parses_the_vendored_docling_corpus
+
+      - name: Verify xberg does not enable tokio/parking_lot
+        run: cargo test --locked -p xberg --test tokio_parking_lot_feature

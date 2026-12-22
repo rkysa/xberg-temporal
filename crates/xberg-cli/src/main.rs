@@ -1225,11 +1225,7 @@ fn main() -> Result<()> {
         }
 
         Commands::Job { command } => match command {
-            JobCommands::Status {
-                job_id,
-                result,
-                format,
-            } => {
+            JobCommands::Status { job_id, result, format } => {
                 commands::job_status_command(job_id, result, format)?;
             }
             JobCommands::Cancel { job_id } => {

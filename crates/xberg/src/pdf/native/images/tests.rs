@@ -605,9 +605,8 @@ pub(super) fn edge_luma(encoded: &[u8]) -> (u8, u8) {
 fn separation_black_images_extract_with_tint_zero_as_paper() {
     for dct in [false, true] {
         let mut doc = crate::pdf::native::NativeDocument::open_bytes(&separation_black_pdf(dct)).expect("open PDF");
-        let (images, warnings) =
-            extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
-                .expect("extraction must not error");
+        let (images, warnings) = extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
+            .expect("extraction must not error");
         assert!(warnings.is_empty(), "dct={dct}: {warnings:?}");
         assert_eq!(images.len(), 1, "dct={dct}");
         assert_eq!(images[0].format, "png", "dct={dct}");
@@ -630,9 +629,8 @@ fn devicen_and_indexed_separation_images_extract_with_tint_zero_as_paper() {
     ] {
         let mut doc =
             crate::pdf::native::NativeDocument::open_bytes(&single_image_pdf(color_space, dct)).expect("open PDF");
-        let (images, warnings) =
-            extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
-                .expect("extraction must not error");
+        let (images, warnings) = extract_images_with_data(&mut doc, None, None, &std::collections::HashMap::new())
+            .expect("extraction must not error");
         assert!(warnings.is_empty(), "{color_space} dct={dct}: {warnings:?}");
         assert_eq!(images.len(), 1, "{color_space} dct={dct}");
         assert_eq!(images[0].format, "png", "{color_space} dct={dct}");

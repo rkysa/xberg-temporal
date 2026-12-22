@@ -288,8 +288,8 @@ impl AwsTextractOcrBackend {
         }
 
         // 6. EKS IRSA / STS AssumeRoleWithWebIdentity (from env or ~/.aws/config profile)
-        let web_identity_token_file = env_var("AWS_WEB_IDENTITY_TOKEN_FILE", dotenv)
-            .or(profile_cfg.web_identity_token_file);
+        let web_identity_token_file =
+            env_var("AWS_WEB_IDENTITY_TOKEN_FILE", dotenv).or(profile_cfg.web_identity_token_file);
         let role_arn = env_var("AWS_ROLE_ARN", dotenv).or(profile_cfg.role_arn);
         if let (Some(token_file), Some(role_arn)) = (web_identity_token_file, role_arn) {
             let creds = self
@@ -327,9 +327,11 @@ impl AwsTextractOcrBackend {
         region: &str,
         dotenv: &HashMap<String, String>,
     ) -> Result<AwsCredentials> {
-        let web_identity_token = tokio::fs::read_to_string(token_file)
-            .await
-            .map_err(|e| XbergError::validation(format!("failed to read AWS_WEB_IDENTITY_TOKEN_FILE '{token_file}': {e}")))?;
+        let web_identity_token = tokio::fs::read_to_string(token_file).await.map_err(|e| {
+            XbergError::validation(format!(
+                "failed to read AWS_WEB_IDENTITY_TOKEN_FILE '{token_file}': {e}"
+            ))
+        })?;
         let web_identity_token = web_identity_token.trim();
         if web_identity_token.is_empty() {
             return Err(XbergError::validation(
@@ -337,10 +339,9 @@ impl AwsTextractOcrBackend {
             ));
         }
 
-        let session_name = env_var("AWS_ROLE_SESSION_NAME", dotenv)
-            .unwrap_or_else(|| "xberg-textract".to_string());
-        let sts_endpoint = env_var("AWS_STS_ENDPOINT", dotenv)
-            .unwrap_or_else(|| format!("https://sts.{region}.amazonaws.com/"));
+        let session_name = env_var("AWS_ROLE_SESSION_NAME", dotenv).unwrap_or_else(|| "xberg-textract".to_string());
+        let sts_endpoint =
+            env_var("AWS_STS_ENDPOINT", dotenv).unwrap_or_else(|| format!("https://sts.{region}.amazonaws.com/"));
 
         let form_body = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("Action", "AssumeRoleWithWebIdentity")
@@ -609,6 +610,7 @@ struct SigV4Headers {
     authorization: String,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_aws_v4_post(
     url: &Url,
     region: &str,
@@ -649,22 +651,20 @@ fn sign_aws_v4_post(
         .iter()
         .map(|(k, v)| format!("{k}:{}\n", v.trim()))
         .collect::<String>();
-    let signed_headers = headers
-        .iter()
-        .map(|(k, _)| *k)
-        .collect::<Vec<_>>()
-        .join(";");
+    let signed_headers = headers.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(";");
 
-    let canonical_request = format!(
-        "POST\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
-    );
+    let canonical_request =
+        format!("POST\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
     let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{}",
         sha256_hex(canonical_request.as_bytes())
     );
 
-    let k_date = hmac_sha256(format!("AWS4{}", creds.secret_access_key).as_bytes(), date_stamp.as_bytes());
+    let k_date = hmac_sha256(
+        format!("AWS4{}", creds.secret_access_key).as_bytes(),
+        date_stamp.as_bytes(),
+    );
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
@@ -1013,23 +1013,20 @@ impl OcrBackend for AwsTextractOcrBackend {
         doc.content = content;
         doc.tables = tables;
         doc.mime_type = Cow::Borrowed("text/plain");
-        doc.metadata.additional.insert(
-            Cow::Borrowed("aws_textract_operation"),
-            serde_json::json!(operation),
-        );
-        doc.metadata.additional.insert(
-            Cow::Borrowed("aws_textract_region"),
-            serde_json::json!(region),
-        );
+        doc.metadata
+            .additional
+            .insert(Cow::Borrowed("aws_textract_operation"), serde_json::json!(operation));
+        doc.metadata
+            .additional
+            .insert(Cow::Borrowed("aws_textract_region"), serde_json::json!(region));
         doc.metadata.additional.insert(
             Cow::Borrowed("aws_textract_block_count"),
             serde_json::json!(parsed.blocks.len()),
         );
         if let Some(meta) = parsed.document_metadata {
-            doc.metadata.additional.insert(
-                Cow::Borrowed("aws_textract_pages"),
-                serde_json::json!(meta.pages),
-            );
+            doc.metadata
+                .additional
+                .insert(Cow::Borrowed("aws_textract_pages"), serde_json::json!(meta.pages));
         }
         if conf_count > 0 {
             doc.metadata.additional.insert(
@@ -1038,10 +1035,9 @@ impl OcrBackend for AwsTextractOcrBackend {
             );
         }
         if !forms.is_empty() {
-            doc.metadata.additional.insert(
-                Cow::Borrowed("aws_textract_forms"),
-                serde_json::Value::Object(forms),
-            );
+            doc.metadata
+                .additional
+                .insert(Cow::Borrowed("aws_textract_forms"), serde_json::Value::Object(forms));
         }
 
         Ok(doc)
@@ -1145,8 +1141,16 @@ mod tests {
             .unwrap();
         let raw_req = req_task.await.unwrap();
 
-        assert!(raw_req.to_ascii_lowercase().contains("x-amz-target: textract.detectdocumenttext"));
-        assert!(raw_req.to_ascii_lowercase().contains("x-amz-security-token: sessiontok"));
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("x-amz-target: textract.detectdocumenttext")
+        );
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("x-amz-security-token: sessiontok")
+        );
         assert!(raw_req.contains("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/"));
         assert!(raw_req.contains("/ap-southeast-1/textract/aws4_request"));
         assert_eq!(doc.content, "Invoice #42\nTotal: $120.00");
@@ -1178,15 +1182,21 @@ mod tests {
         let (endpoint, req_task) = spawn_mock_http("200 OK", body).await;
 
         let backend = AwsTextractOcrBackend::with_defaults(endpoint, "us-east-1", "AKIA", "SECRET", None);
-        let mut cfg = OcrConfig::default();
-        cfg.backend_options = Some(serde_json::json!({
-            "operation": "analyze_document",
-            "feature_types": ["TABLES", "FORMS"]
-        }));
+        let cfg = OcrConfig {
+            backend_options: Some(serde_json::json!({
+                "operation": "analyze_document",
+                "feature_types": ["TABLES", "FORMS"]
+            })),
+            ..Default::default()
+        };
         let doc = backend.process_image(b"\x89PNG\r\n\x1a\nimg", &cfg).await.unwrap();
         let raw_req = req_task.await.unwrap();
 
-        assert!(raw_req.to_ascii_lowercase().contains("x-amz-target: textract.analyzedocument"));
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("x-amz-target: textract.analyzedocument")
+        );
         assert!(doc.content.contains("| Item | Price |"));
         assert!(doc.content.contains("| Widget | $10 |"));
         assert_eq!(
