@@ -100,6 +100,25 @@ jobs:
           dockerfile: docker/Dockerfile.core
           failure-threshold: error
 
+  sonarqube:
+    name: SonarQube Scan
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/temporal'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history for SonarQube)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+        with:
+          args: >
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+
   test:
     name: Unit Tests
     runs-on: ubuntu-latest

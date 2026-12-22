@@ -17,6 +17,7 @@ jobs:
   checks:
     name: Static Analysis & Tests
     uses: ./.github/workflows/ci-pr.yml
+    secrets: inherit
 
   docker-build-check:
     name: Docker Core Build Check
