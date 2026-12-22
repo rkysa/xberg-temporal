@@ -95,9 +95,9 @@ impl Engine {
         #[cfg(not(test))]
         {
             let _ = (input, config);
-            return Err(crate::XbergError::validation(
+            Err(crate::XbergError::validation(
                 "Temporal pipeline executor is not initialized; configure TEMPORAL_ADDRESS and S3_BUCKET and run via Temporal".to_string(),
-            ));
+            ))
         }
         #[cfg(test)]
         #[allow(unreachable_code)]
@@ -158,9 +158,9 @@ impl Engine {
         #[cfg(not(test))]
         {
             let _ = (input, config, pages);
-            return Err(crate::XbergError::validation(
+            Err(crate::XbergError::validation(
                 "Temporal pipeline executor is not initialized; configure TEMPORAL_ADDRESS and S3_BUCKET".to_string(),
-            ));
+            ))
         }
         #[cfg(test)]
         {
@@ -393,9 +393,9 @@ impl Engine {
         #[cfg(not(test))]
         {
             let _ = (inputs, config);
-            return Err(crate::XbergError::validation(
+            Err(crate::XbergError::validation(
                 "Temporal pipeline executor is not initialized; configure TEMPORAL_ADDRESS and S3_BUCKET".to_string(),
-            ));
+            ))
         }
         #[cfg(test)]
         self.extract_batch_inputs(inputs, config).await
@@ -413,9 +413,9 @@ impl Engine {
         #[cfg(not(test))]
         {
             let _ = (inputs, config);
-            return Err(crate::XbergError::validation(
+            Err(crate::XbergError::validation(
                 "Temporal pipeline executor is not initialized; configure TEMPORAL_ADDRESS and S3_BUCKET".to_string(),
-            ));
+            ))
         }
         #[cfg(test)]
         self.extract_batch_inputs(inputs, config).await

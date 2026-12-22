@@ -115,10 +115,7 @@ impl std::fmt::Debug for DeepseekApiOcrBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeepseekApiOcrBackend")
             .field("default_base_url", &self.default_base_url)
-            .field(
-                "default_api_key",
-                &self.default_api_key.as_ref().map(|_| "[redacted]"),
-            )
+            .field("default_api_key", &self.default_api_key.as_ref().map(|_| "[redacted]"))
             .finish()
     }
 }
@@ -156,9 +153,8 @@ impl DeepseekApiOcrBackend {
 
     fn resolve_options(&self, config: &OcrConfig) -> Result<(String, String, String, Duration)> {
         let opts: DeepseekApiOptions = match config.backend_options.as_ref() {
-            Some(val) => serde_json::from_value(val.clone()).map_err(|e| {
-                XbergError::validation(format!("invalid deepseek-api backend_options: {e}"))
-            })?,
+            Some(val) => serde_json::from_value(val.clone())
+                .map_err(|e| XbergError::validation(format!("invalid deepseek-api backend_options: {e}")))?,
             None => DeepseekApiOptions::default(),
         };
 
@@ -279,9 +275,7 @@ impl OcrBackend for DeepseekApiOcrBackend {
             .mime_str(mime)
             .map_err(|e| XbergError::validation(format!("invalid multipart MIME '{mime}': {e}")))?;
 
-        let form = Form::new()
-            .text("purpose", purpose.clone())
-            .part("file", file_part);
+        let form = Form::new().text("purpose", purpose.clone()).part("file", file_part);
 
         let response = self
             .client
@@ -318,9 +312,7 @@ impl OcrBackend for DeepseekApiOcrBackend {
         let trimmed = body_text.trim();
         let mut parsed: DeepseekOcrResponse = serde_json::from_str(trimmed).map_err(|e| {
             let preview: String = trimmed.chars().take(200).collect();
-            XbergError::Other(format!(
-                "deepseek-api returned invalid JSON ({e}): {preview}"
-            ))
+            XbergError::Other(format!("deepseek-api returned invalid JSON ({e}): {preview}"))
         })?;
 
         parsed.pages.sort_by_key(|p| p.index);
@@ -356,10 +348,9 @@ impl OcrBackend for DeepseekApiOcrBackend {
             serde_json::json!(parsed.purpose.unwrap_or(purpose)),
         );
         if let Some(page_count) = parsed.page_count {
-            doc.metadata.additional.insert(
-                Cow::Borrowed("deepseek_ocr_page_count"),
-                serde_json::json!(page_count),
-            );
+            doc.metadata
+                .additional
+                .insert(Cow::Borrowed("deepseek_ocr_page_count"), serde_json::json!(page_count));
         }
         if let Some(usage) = parsed.usage
             && let Ok(usage_json) = serde_json::to_value(usage)
@@ -463,18 +454,24 @@ mod tests {
         let (base_url, req_task) = spawn_mock_server("200 OK", body).await;
 
         let backend = DeepseekApiOcrBackend::with_defaults(base_url, "sk-test-key");
-        let mut cfg = OcrConfig::default();
-        cfg.backend = DEEPSEEK_API_BACKEND_NAME.to_string();
-        cfg.backend_options = Some(serde_json::json!({
-            "purpose": "rich_layout_recognition"
-        }));
+        let cfg = OcrConfig {
+            backend: DEEPSEEK_API_BACKEND_NAME.to_string(),
+            backend_options: Some(serde_json::json!({
+                "purpose": "rich_layout_recognition"
+            })),
+            ..Default::default()
+        };
 
         let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload";
         let doc = backend.process_image(png_bytes, &cfg).await.unwrap();
         let raw_req = req_task.await.unwrap();
 
         assert!(raw_req.contains("POST /v1/tools/ocr HTTP/1.1"));
-        assert!(raw_req.to_ascii_lowercase().contains("authorization: bearer sk-test-key"));
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sk-test-key")
+        );
         assert!(raw_req.contains("rich_layout_recognition"));
         assert!(raw_req.contains("filename=\"page.png\""));
         assert_eq!(doc.content, "First page\n\nSecond page");
@@ -516,12 +513,11 @@ mod tests {
     #[tokio::test]
     async fn rejects_invalid_purpose_without_network_call() {
         let backend = DeepseekApiOcrBackend::with_defaults("http://127.0.0.1:1", "sk-ok");
-        let mut cfg = OcrConfig::default();
-        cfg.backend_options = Some(serde_json::json!({ "purpose": "bogus_mode" }));
-        let err = backend
-            .process_image(b"\x89PNG\r\n\x1a\n123", &cfg)
-            .await
-            .unwrap_err();
+        let cfg = OcrConfig {
+            backend_options: Some(serde_json::json!({ "purpose": "bogus_mode" })),
+            ..Default::default()
+        };
+        let err = backend.process_image(b"\x89PNG\r\n\x1a\n123", &cfg).await.unwrap_err();
         assert!(matches!(err, XbergError::Validation { .. }));
     }
 }

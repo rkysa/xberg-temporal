@@ -1517,9 +1517,9 @@ pub(crate) async fn extract_async_handler(
     #[cfg(not(test))]
     {
         let _ = state;
-        return Err(ApiError::internal(crate::error::XbergError::Other(
+        Err(ApiError::internal(crate::error::XbergError::Other(
             "Temporal pipeline executor is not initialized".to_string(),
-        )));
+        )))
     }
 
     #[cfg(test)]

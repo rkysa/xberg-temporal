@@ -136,11 +136,7 @@ impl TaskQueueConfig {
                 out.push(resolved);
             }
         }
-        if out.is_empty() {
-            self.all_queues()
-        } else {
-            out
-        }
+        if out.is_empty() { self.all_queues() } else { out }
     }
 }
 
@@ -234,11 +230,7 @@ impl StorageConfig {
             env_var("S3_SECRET_ACCESS_KEY", &dotenv).or_else(|| env_var("AWS_SECRET_ACCESS_KEY", &dotenv));
         let allow_http = env_var("S3_ALLOW_HTTP", &dotenv)
             .map(|v| parse_bool(&v))
-            .unwrap_or_else(|| {
-                endpoint
-                    .as_deref()
-                    .is_some_and(|ep| ep.starts_with("http://"))
-            });
+            .unwrap_or_else(|| endpoint.as_deref().is_some_and(|ep| ep.starts_with("http://")));
         let prefix = env_var("S3_PREFIX", &dotenv)
             .map(|p| p.trim_matches('/').to_string())
             .filter(|p| !p.is_empty());

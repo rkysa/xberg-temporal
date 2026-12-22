@@ -23,6 +23,8 @@ RUN apt-get update && \
         libarchive-dev libcurl4-openssl-dev \
         clang \
         nasm \
+        protobuf-compiler \
+        libprotobuf-dev \
         curl \
         file \
         ca-certificates \

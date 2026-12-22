@@ -785,12 +785,12 @@ impl XbergActivities {
             .put_bytes(&result_key, Bytes::from(result_json.clone()))
             .await?;
 
-        if input.cacheable {
-            if let Ok(compressed) = zstd::encode_all(result_json.as_slice(), 3) {
-                let cache_obj_key = keys::result_cache(&input.cache_key);
-                if let Err(err) = self.store.put_bytes(&cache_obj_key, Bytes::from(compressed)).await {
-                    tracing::warn!(key = %cache_obj_key, error = %err, "failed to populate S3 result cache");
-                }
+        if input.cacheable
+            && let Ok(compressed) = zstd::encode_all(result_json.as_slice(), 3)
+        {
+            let cache_obj_key = keys::result_cache(&input.cache_key);
+            if let Err(err) = self.store.put_bytes(&cache_obj_key, Bytes::from(compressed)).await {
+                tracing::warn!(key = %cache_obj_key, error = %err, "failed to populate S3 result cache");
             }
         }
 

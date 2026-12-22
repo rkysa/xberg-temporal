@@ -396,16 +396,11 @@ impl GcpDocumentAiOcrBackend {
 
     async fn exchange_credentials_file(&self, path: &std::path::Path) -> Result<CachedToken> {
         let display = path.display();
-        let raw = tokio::fs::read_to_string(path).await.map_err(|e| {
-            XbergError::validation(format!(
-                "failed to read GCP credentials file '{display}': {e}"
-            ))
-        })?;
-        let raw_json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-            XbergError::validation(format!(
-                "invalid GCP credentials JSON in '{display}': {e}"
-            ))
-        })?;
+        let raw = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|e| XbergError::validation(format!("failed to read GCP credentials file '{display}': {e}")))?;
+        let raw_json: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| XbergError::validation(format!("invalid GCP credentials JSON in '{display}': {e}")))?;
         let cred_type = raw_json
             .get("type")
             .and_then(serde_json::Value::as_str)
@@ -413,15 +408,13 @@ impl GcpDocumentAiOcrBackend {
 
         match cred_type {
             "service_account" => {
-                let sa: ServiceAccountJson = serde_json::from_value(raw_json).map_err(|e| {
-                    XbergError::validation(format!("invalid service_account JSON in '{display}': {e}"))
-                })?;
+                let sa: ServiceAccountJson = serde_json::from_value(raw_json)
+                    .map_err(|e| XbergError::validation(format!("invalid service_account JSON in '{display}': {e}")))?;
                 self.exchange_service_account(sa).await
             }
             "authorized_user" => {
-                let user: AuthorizedUserJson = serde_json::from_value(raw_json).map_err(|e| {
-                    XbergError::validation(format!("invalid authorized_user JSON in '{display}': {e}"))
-                })?;
+                let user: AuthorizedUserJson = serde_json::from_value(raw_json)
+                    .map_err(|e| XbergError::validation(format!("invalid authorized_user JSON in '{display}': {e}")))?;
                 self.exchange_authorized_user(user).await
             }
             "external_account" => {
@@ -493,7 +486,12 @@ impl GcpDocumentAiOcrBackend {
             .finish();
 
         let sts_token = self
-            .post_oauth_form(token_url, form_body, ext.quota_project_id.clone(), "external_account WIF STS")
+            .post_oauth_form(
+                token_url,
+                form_body,
+                ext.quota_project_id.clone(),
+                "external_account WIF STS",
+            )
             .await?;
 
         let Some(imp_url) = ext
@@ -561,9 +559,7 @@ impl GcpDocumentAiOcrBackend {
     async fn load_wif_subject_token(&self, source: &ExternalCredentialSource) -> Result<String> {
         let raw = if let Some(ref file_path) = source.file {
             tokio::fs::read_to_string(file_path).await.map_err(|e| {
-                XbergError::validation(format!(
-                    "failed to read GCP WIF subject token file '{file_path}': {e}"
-                ))
+                XbergError::validation(format!("failed to read GCP WIF subject token file '{file_path}': {e}"))
             })?
         } else if let Some(ref url) = source.url {
             let mut req = self.client.get(url).timeout(Duration::from_secs(10));
@@ -602,18 +598,15 @@ impl GcpDocumentAiOcrBackend {
                     "GCP WIF JSON credential_source.format requires subject_token_field_name".to_string(),
                 )
             })?;
-            let parsed: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
-                XbergError::validation(format!("GCP WIF subject token is not valid JSON: {e}"))
-            })?;
+            let parsed: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| XbergError::validation(format!("GCP WIF subject token is not valid JSON: {e}")))?;
             let tok = parsed
                 .get(field)
                 .and_then(serde_json::Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    XbergError::validation(format!(
-                        "GCP WIF subject token JSON missing string field '{field}'"
-                    ))
+                    XbergError::validation(format!("GCP WIF subject token JSON missing string field '{field}'"))
                 })?;
             return Ok(tok.to_string());
         }
@@ -670,8 +663,8 @@ impl GcpDocumentAiOcrBackend {
     }
 
     async fn fetch_metadata_adc_token(&self, dotenv: &HashMap<String, String>) -> Result<CachedToken> {
-        let base = env_var("GCP_METADATA_ENDPOINT", dotenv)
-            .unwrap_or_else(|| "http://metadata.google.internal".to_string());
+        let base =
+            env_var("GCP_METADATA_ENDPOINT", dotenv).unwrap_or_else(|| "http://metadata.google.internal".to_string());
         let url = format!(
             "{}/computeMetadata/v1/instance/service-accounts/default/token",
             base.trim_end_matches('/')
@@ -714,9 +707,12 @@ fn default_gcloud_adc_path(dotenv: &HashMap<String, String>) -> Option<PathBuf> 
     if let Some(cfg_dir) = env_var("CLOUDSDK_CONFIG", dotenv) {
         return Some(PathBuf::from(cfg_dir).join("application_default_credentials.json"));
     }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".config").join("gcloud").join("application_default_credentials.json"))
+    std::env::var("HOME").ok().map(|h| {
+        PathBuf::from(h)
+            .join(".config")
+            .join("gcloud")
+            .join("application_default_credentials.json")
+    })
 }
 
 /// Build the Document AI `:process` endpoint URL.
@@ -1160,7 +1156,10 @@ mod tests {
             socket.write_all(reply.as_bytes()).await.unwrap();
             String::from_utf8_lossy(&buf).into_owned()
         });
-        (format!("http://{addr}/v1/projects/p/locations/us/processors/proc:process"), handle)
+        (
+            format!("http://{addr}/v1/projects/p/locations/us/processors/proc:process"),
+            handle,
+        )
     }
 
     #[test]
@@ -1213,7 +1212,11 @@ mod tests {
             .unwrap();
         let raw_req = req_task.await.unwrap();
 
-        assert!(raw_req.to_ascii_lowercase().contains("authorization: bearer ya29.test-token"));
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer ya29.test-token")
+        );
         assert!(raw_req.contains("\"mimeType\":\"image/png\""));
         assert!(doc.content.contains("Receipt"));
         assert!(doc.content.contains("| Item | Price |"));
@@ -1227,7 +1230,11 @@ mod tests {
 
     #[tokio::test]
     async fn maps_http_403_to_validation_and_503_to_retryable() {
-        let (ep_403, _) = spawn_mock_http("403 Forbidden", r#"{"error":{"message":"permission denied"}}"#.to_string()).await;
+        let (ep_403, _) = spawn_mock_http(
+            "403 Forbidden",
+            r#"{"error":{"message":"permission denied"}}"#.to_string(),
+        )
+        .await;
         let b_403 = GcpDocumentAiOcrBackend::with_defaults(ep_403, "ya29.bad");
         let err_403 = b_403
             .process_image(b"\x89PNG\r\n\x1a\nimg", &OcrConfig::default())
@@ -1235,7 +1242,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err_403, XbergError::Validation { .. }));
 
-        let (ep_503, _) = spawn_mock_http("503 Service Unavailable", r#"{"error":{"message":"unavailable"}}"#.to_string()).await;
+        let (ep_503, _) = spawn_mock_http(
+            "503 Service Unavailable",
+            r#"{"error":{"message":"unavailable"}}"#.to_string(),
+        )
+        .await;
         let b_503 = GcpDocumentAiOcrBackend::with_defaults(ep_503, "ya29.ok");
         let err_503 = b_503
             .process_image(b"\x89PNG\r\n\x1a\nimg", &OcrConfig::default())
@@ -1272,11 +1283,8 @@ mod tests {
             r#"{"access_token":"ya29.user-token","expires_in":3600}"#.to_string(),
         )
         .await;
-        let (docai_url, docai_task) = spawn_mock_http(
-            "200 OK",
-            r#"{"document":{"text":"ADC hello","pages":[]}}"#.to_string(),
-        )
-        .await;
+        let (docai_url, docai_task) =
+            spawn_mock_http("200 OK", r#"{"document":{"text":"ADC hello","pages":[]}}"#.to_string()).await;
 
         let dir = tempfile::tempdir().unwrap();
         let adc_file = dir.path().join("application_default_credentials.json");
@@ -1295,23 +1303,30 @@ mod tests {
         .unwrap();
 
         let backend = GcpDocumentAiOcrBackend::new();
-        let mut cfg = OcrConfig::default();
-        cfg.backend_options = Some(serde_json::json!({
-            "endpoint_url": docai_url,
-            "credentials_path": adc_file.to_string_lossy()
-        }));
+        let cfg = OcrConfig {
+            backend_options: Some(serde_json::json!({
+                "endpoint_url": docai_url,
+                "credentials_path": adc_file.to_string_lossy()
+            })),
+            ..Default::default()
+        };
 
-        let doc = backend
-            .process_image(b"\x89PNG\r\n\x1a\nimg", &cfg)
-            .await
-            .unwrap();
+        let doc = backend.process_image(b"\x89PNG\r\n\x1a\nimg", &cfg).await.unwrap();
         let oauth_req = oauth_task.await.unwrap();
         let docai_req = docai_task.await.unwrap();
 
         assert!(oauth_req.contains("grant_type=refresh_token"));
         assert!(oauth_req.contains("client_id=cid-123"));
-        assert!(docai_req.to_ascii_lowercase().contains("authorization: bearer ya29.user-token"));
-        assert!(docai_req.to_ascii_lowercase().contains("x-goog-user-project: my-quota-proj"));
+        assert!(
+            docai_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer ya29.user-token")
+        );
+        assert!(
+            docai_req
+                .to_ascii_lowercase()
+                .contains("x-goog-user-project: my-quota-proj")
+        );
         assert_eq!(doc.content, "ADC hello");
     }
 
@@ -1361,7 +1376,11 @@ mod tests {
 
         assert!(sts_req.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange"));
         assert!(sts_req.contains("subject_token=eyJ.oidc.jwt"));
-        assert!(imp_req.to_ascii_lowercase().contains("authorization: bearer sts-federated-tok"));
+        assert!(
+            imp_req
+                .to_ascii_lowercase()
+                .contains("authorization: bearer sts-federated-tok")
+        );
         assert_eq!(cached.access_token, "ya29.wif-impersonated");
         assert_eq!(cached.quota_project_id.as_deref(), Some("wif-proj"));
         assert!(cached.is_fresh());
