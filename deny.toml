@@ -9,8 +9,8 @@ feature-depth = 1
 [advisories]
 ignore = [
   { id = "RUSTSEC-2024-0436", reason = "unmaintained only; paste 1.0.15 is a proc-macro dependency with no maintained drop-in replacement" },
-  { id = "RUSTSEC-2026-0543", reason = "unmaintained only, no safe upgrade; chrono arrives through nom-exif and hf-hub (hf-xet, xet-*), with no maintained drop-in replacement yet" },
   { id = "RUSTSEC-2026-0542", reason = "unmaintained only, wraps chrono; arrives transitively through xet-data" },
+  { id = "RUSTSEC-2026-0450", reason = "ocipkg 0.2.9 is a build-dep of optional intel-mkl-src (candle-mkl feature only); never compiled or shipped in default/all/Docker builds" },
 ]
 
 [licenses]
