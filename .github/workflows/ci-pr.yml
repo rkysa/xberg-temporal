@@ -101,7 +101,7 @@ jobs:
           failure-threshold: error
 
   sonarqube:
-    name: SonarQube Scan
+    name: sonarqube
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/temporal'
     runs-on: ubuntu-latest
     steps:
