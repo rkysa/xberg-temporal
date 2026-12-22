@@ -24,6 +24,7 @@ RUN apt-get update && \
         clang \
         nasm \
         protobuf-compiler \
+        libprotobuf-dev \
         curl \
         file \
         ca-certificates \
