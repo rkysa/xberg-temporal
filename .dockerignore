@@ -21,6 +21,7 @@
 !crates/xberg-candle-ocr/
 !crates/xberg-pdfium-render/
 !crates/xberg-native-pdf/
+!crates/xberg-temporal/
 !crates/xberg-ffi/
 !crates/xberg-libwpd/
 !crates/xberg-py/
