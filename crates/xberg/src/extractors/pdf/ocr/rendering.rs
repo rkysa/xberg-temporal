@@ -513,7 +513,7 @@ pub(super) async fn recover_image_xobjects(
     outcome.document = documents
         .filter(|documents| !documents.is_empty())
         .map(join_xobject_documents);
-    outcome.mean_confidence = (confidence_words > 0).then(|| confidence_weighted / confidence_words as f64);
+    outcome.mean_confidence = (confidence_words > 0).then_some(confidence_weighted / confidence_words as f64);
     // The page-level gate the acceptance path applies, so a retry that only looks read is not
     // adopted in its place. Thresholds come from the caller's proven-read policy; the budget
     // route always supplies them. ~keep
