@@ -4,9 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  release:
-    types:
-      - published
   workflow_dispatch:
     inputs:
       tag:
@@ -90,8 +87,6 @@ jobs:
             fi
           elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             RAW_TAG="${GITHUB_REF#refs/tags/}"
-          elif [ "${GITHUB_EVENT_NAME}" = "release" ]; then
-            RAW_TAG="$(jq -er '.release.tag_name // ""' "$GITHUB_EVENT_PATH")"
           fi
 
           if [ -z "$RAW_TAG" ]; then

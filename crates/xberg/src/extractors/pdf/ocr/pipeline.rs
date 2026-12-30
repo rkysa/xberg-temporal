@@ -2846,7 +2846,7 @@ impl MixedOcrContext<'_> {
             let points_per_pixel_override = {
                 let (_, page_height_pt) = page_dimensions_pt(&render_doc, page_idx);
                 let image_height_px = image_arc.height();
-                (image_height_px > 0).then(|| page_height_pt / image_height_px as f32)
+                (image_height_px > 0).then_some(page_height_pt / image_height_px as f32)
             };
             #[cfg(all(paddle_ocr, feature = "ocr"))]
             let allow_stored_retry = !capture_rasters
@@ -3177,7 +3177,7 @@ impl MixedOcrContext<'_> {
             let points_per_pixel_override = {
                 let (_, page_height_pt) = page_dimensions_pt(&self.render_doc, *page_idx);
                 let image_height_px = image.height();
-                (image_height_px > 0).then(|| page_height_pt / image_height_px as f32)
+                (image_height_px > 0).then_some(page_height_pt / image_height_px as f32)
             };
             // See the matching comment on the sibling `JoinSet` branch above (#665).
             #[cfg(feature = "layout-detection")]
@@ -5055,7 +5055,7 @@ impl MixedOcrContext<'_> {
                         let (width_pt, height_pt) =
                             page_dimensions_pt(&self.render_doc, page_number.saturating_sub(1) as usize);
                         (width_px > 0 && height_px > 0)
-                            .then(|| (width_pt / width_px as f32, height_pt / height_px as f32))
+                            .then_some((width_pt / width_px as f32, height_pt / height_px as f32))
                     }
                     None => Some((1.0, 1.0)),
                 };

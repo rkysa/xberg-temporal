@@ -169,7 +169,7 @@ impl ConfidenceSignals {
             (sum + score * word_count as f64, words + word_count)
         });
 
-        (total_words > 0).then(|| (weighted_sum / total_words as f64, total_words))
+        (total_words > 0).then_some((weighted_sum / total_words as f64, total_words))
     }
 }
 
