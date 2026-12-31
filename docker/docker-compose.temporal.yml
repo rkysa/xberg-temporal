@@ -1,6 +1,7 @@
 # Xberg Temporal multi-container deployment (REST API + MCP HTTP + 4 specialized worker pools)
 #
 # Prerequisites:
+#   - Docker Compose 2.24.0 or later (optional `env_file`).
 #   - External Temporal server and S3/MinIO configured in Dopbase or repo-root `.env` (see `.env.example`).
 #   - Build the full image once (or point XBERG_IMAGE at your registry tag):
 #       docker build -f docker/Dockerfile.full --build-arg XBERG_BUILD_ID=$(git rev-parse --short HEAD) -t xberg:full .

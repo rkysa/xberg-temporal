@@ -122,13 +122,15 @@ dopbase run -- docker run --env-file <(xberg_env) -p 8000:8000 -e XBERG_API_TOKE
 
 In the other commands, likewise replace `--env-file .env` with `--env-file <(xberg_env)` and `-e XBERG_API_TOKEN="$XBERG_API_TOKEN"` with `-e XBERG_API_TOKEN`. Only variable names pass through the file, so no secret is written to disk. Unset names are skipped. Add `-e <KEY>` for a setting that `.env.example` does not list.
 
-**Compose:** replace `--env-file .env` with the prefix:
+**Compose** (2.24.0 or later): replace `--env-file .env` with the prefix:
 
 ```bash
 dopbase run -- docker compose -f docker/docker-compose.temporal.yml up -d
 ```
 
-Without `.env`, the containers receive only the variables listed in the compose file: `RUST_LOG`, `TEMPORAL_*`, the four `XBERG_TEMPORAL_{CPU,OCR,LLM,EMBED}_QUEUE` names, `S3_*`, and the DeepSeek, AWS and Google Cloud settings from `.env.example`, plus `XBERG_API_TOKEN` and `XBERG_ALLOW_UNAUTHENTICATED` for `api` and `mcp`. Add any other setting to `x-xberg-env`. To fill gaps in Dopbase from a `.env`, use the prefix and keep `--env-file .env`; stored values win.
+Without `.env`, the containers receive only the variables listed in the compose file: `RUST_LOG`, `TEMPORAL_*`, the four `XBERG_TEMPORAL_{CPU,OCR,LLM,EMBED}_QUEUE` names, `S3_*`, and the DeepSeek, AWS and Google Cloud settings from `.env.example`, plus `XBERG_API_TOKEN` and `XBERG_ALLOW_UNAUTHENTICATED` for `api` and `mcp`. Add any other setting to `x-xberg-env`.
+
+To fill gaps in Dopbase from a `.env`, use the prefix and keep `--env-file .env`; without that flag, listed variables ignore the file. Stored values win for listed variables only: an unlisted one always comes from `.env`.
 
 ## Usage Modes
 
