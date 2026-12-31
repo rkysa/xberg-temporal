@@ -266,6 +266,7 @@ GEMINI.md
 
 # Misc
 .env
+/dopbase.json
 output.txt
 examples.txt
 requirements.txt
