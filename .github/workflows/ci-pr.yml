@@ -195,3 +195,27 @@ jobs:
 
       - name: Verify xberg does not enable tokio/parking_lot
         run: cargo test --locked -p xberg --test tokio_parking_lot_feature
+
+  cli-test:
+    name: CLI Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake g++ pkg-config libssl-dev clang nasm protobuf-compiler libprotobuf-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-test
+
+      - name: Test xberg-cli
+        run: cargo test --locked -p xberg-cli --no-default-features --features api,mcp,redaction
