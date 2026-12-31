@@ -22,7 +22,7 @@ use temporalio_common::protos::temporal::api::workflowservice::v1::{
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::{NAMESPACE, Services, pipeline};
+use crate::{NAMESPACE, Services, Worker, pipeline};
 
 const FRAME_HEADER_BYTES: usize = 5;
 
@@ -86,7 +86,7 @@ fn start(
         .expect("execution table lock")
         .insert(request.workflow_id.clone(), receiver);
     let store = Arc::clone(&services.store);
-    let has_worker = services.has_worker;
+    let worker = services.worker;
     let execution_run_id = run_id.clone();
     let execution_timeout = request
         .workflow_execution_timeout
@@ -94,10 +94,10 @@ fn start(
         .filter(|timeout| !timeout.is_zero());
     tokio::spawn(async move {
         let execution = async {
-            if has_worker {
-                pipeline::run(store, request, execution_run_id).await
-            } else {
-                std::future::pending().await
+            match worker {
+                Worker::Running => pipeline::run(store, request, execution_run_id).await,
+                Worker::Absent => std::future::pending().await,
+                Worker::FailingWith(error) => pipeline::failed(&error()),
             }
         };
         let (event_type, attributes) = match execution_timeout {

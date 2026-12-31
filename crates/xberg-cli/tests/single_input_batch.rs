@@ -9,7 +9,7 @@ use xberg::cancellation::CancellationToken;
 use xberg::core::config::{ExtractionErrorItem, ExtractionResult};
 use xberg::engine::seams::PipelineExecutor;
 use xberg::{ExtractInput, ExtractInputKind, ExtractInputWithOptions, ExtractionConfig, XbergError};
-use xberg_temporal::{RuntimeConfig, XbergTemporalClient};
+use xberg_temporal::{RuntimeConfig, TemporalPipelineError, XbergTemporalClient};
 use xberg_temporal_loopback::LoopbackServices;
 
 const CORRUPT_PDF: &[u8] = b"%PDF-1.7\nnot a document";
@@ -166,6 +166,23 @@ fn a_service_failure_fails_the_call() {
     for settings in [without_bucket, without_namespace] {
         let outcome = run(async {
             let client = connect(&settings).await;
+            extract_batch(&client, vec![readable_text()], &ExtractionConfig::default()).await
+        });
+        assert!(matches!(outcome, Err(XbergError::Other(_))), "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_worker_that_fails_for_another_reason_than_its_input_fails_the_call() {
+    let failures: [fn() -> TemporalPipelineError; 3] = [
+        || TemporalPipelineError::Storage("the object store is unavailable".to_owned()),
+        || TemporalPipelineError::Codec("a stored result cannot be decoded".to_owned()),
+        || TemporalPipelineError::Temporal("a worker task was aborted".to_owned()),
+    ];
+    for failure in failures {
+        let services = LoopbackServices::start_with_failing_worker(failure);
+        let outcome = run(async {
+            let client = connect(&services.runtime_config()).await;
             extract_batch(&client, vec![readable_text()], &ExtractionConfig::default()).await
         });
         assert!(matches!(outcome, Err(XbergError::Other(_))), "{outcome:?}");

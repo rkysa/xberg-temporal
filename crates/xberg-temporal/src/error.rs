@@ -6,7 +6,13 @@ use thiserror::Error;
 use xberg::XbergError;
 use xberg::core::config::ExtractionErrorItem;
 
-pub(crate) const STORAGE_ERROR_TYPE: &str = "XbergStorageError";
+const STORAGE_ERROR_TYPE: &str = "XbergStorageError";
+const CODEC_ERROR_TYPE: &str = "XbergCodecError";
+const TEMPORAL_ERROR_TYPE: &str = "XbergTemporalError";
+
+pub(crate) fn is_service_error_type(type_name: &str) -> bool {
+    [STORAGE_ERROR_TYPE, CODEC_ERROR_TYPE, TEMPORAL_ERROR_TYPE].contains(&type_name)
+}
 
 /// Result alias for `xberg-temporal`.
 pub type TemporalResult<T> = std::result::Result<T, TemporalPipelineError>;
@@ -85,8 +91,8 @@ impl TemporalPipelineError {
             Self::ObjectNotFound(_) => "XbergObjectNotFound",
             Self::JobNotFound(_) => "XbergJobNotFound",
             Self::Storage(_) => STORAGE_ERROR_TYPE,
-            Self::Codec(_) => "XbergCodecError",
-            Self::Temporal(_) => "XbergTemporalError",
+            Self::Codec(_) => CODEC_ERROR_TYPE,
+            Self::Temporal(_) => TEMPORAL_ERROR_TYPE,
             Self::WorkflowFailed { .. } => "XbergWorkflowFailed",
             Self::Xberg(err) => xberg_error_type_name(err),
         }

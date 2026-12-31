@@ -20,7 +20,7 @@ use xberg::core::config::{ExtractionConfig, ExtractionResult};
 use xberg::engine::seams::AsyncExtractionOptions;
 
 use crate::config::{RuntimeConfig, TaskQueueConfig, TemporalConfig};
-use crate::error::{STORAGE_ERROR_TYPE, TemporalPipelineError, TemporalResult};
+use crate::error::{TemporalPipelineError, TemporalResult, is_service_error_type};
 use crate::storage::{BlobStore, ObjectStoreBlobStore};
 use crate::types::{
     BatchDocumentItem, BatchExtractionWorkflowInput, BatchExtractionWorkflowOutput, ChunkTextWorkflowInput,
@@ -47,7 +47,8 @@ fn workflow_error(workflow_id: &str, error: WorkflowGetResultError) -> TemporalP
         WorkflowGetResultError::Failed(failure) => {
             let cause = root_cause(&failure);
             let reason = cause.failure().message.clone();
-            if matches!(cause, IncomingError::Application(failure) if failure.type_name() == Some(STORAGE_ERROR_TYPE)) {
+            if matches!(cause, IncomingError::Application(failure) if failure.type_name().is_some_and(is_service_error_type))
+            {
                 return TemporalPipelineError::Temporal(format!("workflow '{workflow_id}' failed: {reason}"));
             }
             reason

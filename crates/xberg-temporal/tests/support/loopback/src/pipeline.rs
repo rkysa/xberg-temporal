@@ -49,6 +49,16 @@ fn activity_failure(error: &TemporalPipelineError) -> Failure {
     }
 }
 
+pub fn failed(error: &TemporalPipelineError) -> (EventType, Attributes) {
+    (
+        EventType::WorkflowExecutionFailed,
+        Attributes::WorkflowExecutionFailedEventAttributes(WorkflowExecutionFailedEventAttributes {
+            failure: Some(activity_failure(error)),
+            ..Default::default()
+        }),
+    )
+}
+
 pub fn timed_out() -> (EventType, Attributes) {
     (
         EventType::WorkflowExecutionTimedOut,
@@ -69,13 +79,7 @@ pub async fn run(
                 ..Default::default()
             }),
         ),
-        Err(error) => (
-            EventType::WorkflowExecutionFailed,
-            Attributes::WorkflowExecutionFailedEventAttributes(WorkflowExecutionFailedEventAttributes {
-                failure: Some(activity_failure(&error)),
-                ..Default::default()
-            }),
-        ),
+        Err(error) => failed(&error),
     }
 }
 

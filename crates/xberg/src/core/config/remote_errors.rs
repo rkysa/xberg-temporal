@@ -33,11 +33,13 @@ pub(crate) fn public_error_message(error: &XbergError, full_message: &str) -> St
 /// Scrub `message`, replacing the text of an I/O or cache error it reports, such as the cause of
 /// a failed workflow, with the fixed public message.
 fn redact_message(message: &str) -> String {
-    if PUBLIC_MESSAGES.iter().any(|public| message.ends_with(public)) {
-        return redact_paths(message);
-    }
     for (label, public) in [("IO error: ", IO_ERROR_MESSAGE), ("Cache error: ", CACHE_ERROR_MESSAGE)] {
-        if let Some((context, _)) = message.split_once(label) {
+        if let Some(start) = message.find(label) {
+            let (context, reported) = message.split_at(start);
+            let public = PUBLIC_MESSAGES
+                .into_iter()
+                .find(|public| *public == reported)
+                .unwrap_or(public);
             return format!("{}{public}", redact_paths(context));
         }
     }
@@ -286,5 +288,7 @@ mod tests {
             public_error_message(&error, &error.to_string()),
             format!("workflow 'xberg-extract-1' failed: {IO_ERROR_MESSAGE}")
         );
+        let ends_like_a_public_message = format!("{io}: {IO_NOT_FOUND_MESSAGE}");
+        assert_eq!(redact_message(&ends_like_a_public_message), IO_ERROR_MESSAGE);
     }
 }
