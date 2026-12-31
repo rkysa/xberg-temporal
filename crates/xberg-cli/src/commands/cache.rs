@@ -16,8 +16,6 @@ use serde_json::json;
 ))]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(test)]
-use xberg::cache;
 
 use crate::{WireFormat, style};
 
