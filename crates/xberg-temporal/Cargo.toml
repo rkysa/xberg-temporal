@@ -71,3 +71,4 @@ zstd = "0.14"
 [dev-dependencies]
 tar.workspace = true
 tempfile.workspace = true
+xberg-child-test.workspace = true

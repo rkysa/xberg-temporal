@@ -8,7 +8,7 @@ All extraction, batch, archive, URL crawl, chunking, embedding, async job, and c
 
 | Command | Description |
 |---|---|
-| `xberg worker` | Start a Temporal worker (`--queues all` or `--queues cpu,ocr,llm,embed`) |
+| `xberg worker` | Start a Temporal worker (`--queues all` or `--queues cpu,ocr,llm,embed`; without the flag, `XBERG_TEMPORAL_QUEUES` from the environment, then from `.env`, then `all`) |
 | `xberg serve` | Start the Temporal-backed REST API server (`--host`, `--port`, `--config xberg.toml`) |
 | `xberg mcp` | Start the Temporal-backed MCP server (`stdio` default, or `--transport http --host ... --port ...`) |
 | `xberg extract` | Extract a local file (auto-staged to S3), `s3://bucket/key` URI, or `--url https://...` (`--async` supported) |
