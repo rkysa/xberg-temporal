@@ -4,6 +4,15 @@ use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::ActivityError;
 use thiserror::Error;
 use xberg::XbergError;
+use xberg::core::config::ExtractionErrorItem;
+
+const STORAGE_ERROR_TYPE: &str = "XbergStorageError";
+const CODEC_ERROR_TYPE: &str = "XbergCodecError";
+const TEMPORAL_ERROR_TYPE: &str = "XbergTemporalError";
+
+pub(crate) fn is_service_error_type(type_name: &str) -> bool {
+    [STORAGE_ERROR_TYPE, CODEC_ERROR_TYPE, TEMPORAL_ERROR_TYPE].contains(&type_name)
+}
 
 /// Result alias for `xberg-temporal`.
 pub type TemporalResult<T> = std::result::Result<T, TemporalPipelineError>;
@@ -53,6 +62,10 @@ pub enum TemporalPipelineError {
     /// Temporal client or worker runtime error.
     #[error("temporal runtime error: {0}")]
     Temporal(String),
+
+    /// A workflow ran but could not process its input.
+    #[error("workflow '{workflow_id}' failed: {reason}")]
+    WorkflowFailed { workflow_id: String, reason: String },
 }
 
 impl TemporalPipelineError {
@@ -63,7 +76,8 @@ impl TemporalPipelineError {
             | Self::InvalidInput(_)
             | Self::ObjectNotFound(_)
             | Self::JobNotFound(_)
-            | Self::Codec(_) => Retryability::NonRetryable,
+            | Self::Codec(_)
+            | Self::WorkflowFailed { .. } => Retryability::NonRetryable,
             Self::Storage(_) | Self::Temporal(_) => Retryability::Retryable,
             Self::Xberg(err) => classify_xberg_error(err),
         }
@@ -76,9 +90,10 @@ impl TemporalPipelineError {
             Self::InvalidInput(_) => "XbergInvalidInput",
             Self::ObjectNotFound(_) => "XbergObjectNotFound",
             Self::JobNotFound(_) => "XbergJobNotFound",
-            Self::Storage(_) => "XbergStorageError",
-            Self::Codec(_) => "XbergCodecError",
-            Self::Temporal(_) => "XbergTemporalError",
+            Self::Storage(_) => STORAGE_ERROR_TYPE,
+            Self::Codec(_) => CODEC_ERROR_TYPE,
+            Self::Temporal(_) => TEMPORAL_ERROR_TYPE,
+            Self::WorkflowFailed { .. } => "XbergWorkflowFailed",
             Self::Xberg(err) => xberg_error_type_name(err),
         }
     }
@@ -110,6 +125,16 @@ impl TemporalPipelineError {
                 ActivityError::application(failure)
             }
         }
+    }
+}
+
+pub(crate) fn workflow_error_item(index: usize, source: String, message: String) -> ExtractionErrorItem {
+    ExtractionErrorItem {
+        index,
+        code: 1017,
+        error_type: "workflow_error".to_owned(),
+        source,
+        message,
     }
 }
 

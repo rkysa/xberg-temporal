@@ -266,6 +266,8 @@ GEMINI.md
 
 # Misc
 .env
+.env.*
+!.env.example
 /dopbase.json
 output.txt
 examples.txt

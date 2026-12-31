@@ -11,14 +11,13 @@ use std::time::Instant;
 use async_trait::async_trait;
 use bytes::Bytes;
 use xberg::core::config::{
-    ExtractInput, ExtractInputKind, ExtractInputWithOptions, ExtractionConfig, ExtractionErrorItem, ExtractionResult,
-    ExtractionSummary,
+    ExtractInput, ExtractInputKind, ExtractInputWithOptions, ExtractionConfig, ExtractionResult, ExtractionSummary,
 };
 use xberg::engine::seams::{AsyncExtractionOptions, ExternalCancelOutcome, ExternalJobStatus, PipelineExecutor};
 use xberg::{Result, XbergError};
 
 use crate::client::XbergTemporalClient;
-use crate::error::TemporalPipelineError;
+use crate::error::{TemporalPipelineError, TemporalResult, workflow_error_item};
 use crate::types::{BatchDocumentItem, ExtractionWorkflowInput, is_http_url};
 #[cfg(any(feature = "redaction", feature = "layout-detection"))]
 use crate::{
@@ -32,6 +31,33 @@ fn map_err(err: TemporalPipelineError) -> XbergError {
         TemporalPipelineError::Config(msg) | TemporalPipelineError::InvalidInput(msg) => XbergError::validation(msg),
         TemporalPipelineError::ObjectNotFound(msg) => XbergError::validation(format!("object not found: {msg}")),
         other => XbergError::Other(other.to_string()),
+    }
+}
+
+enum ExtractionFailure {
+    Input(TemporalPipelineError),
+    Service(TemporalPipelineError),
+}
+
+impl ExtractionFailure {
+    fn while_preparing(error: TemporalPipelineError) -> Self {
+        match error {
+            TemporalPipelineError::Storage(_) => Self::Service(error),
+            _ => Self::Input(error),
+        }
+    }
+
+    fn while_extracting(error: TemporalPipelineError) -> Self {
+        match error {
+            TemporalPipelineError::WorkflowFailed { .. } => Self::Input(error),
+            _ => Self::Service(error),
+        }
+    }
+
+    fn into_error(self) -> XbergError {
+        match self {
+            Self::Input(error) | Self::Service(error) => map_err(error),
+        }
     }
 }
 
@@ -79,7 +105,8 @@ impl XbergTemporalClient {
         }
         let config = apply_input_overrides(config, &input, None);
         let cancellation = config.cancel_token.clone();
-        let (input_s3_uri, filename, declared_mime) = self.resolve_input_to_s3(input, &config).await?;
+        let (input_s3_uri, filename, declared_mime) =
+            self.resolve_input_to_s3(input, &config).await.map_err(map_err)?;
         let id = format!("xberg-specialized-{}", uuid::Uuid::new_v4());
         let options = self.workflow_start_options(
             &id,
@@ -127,7 +154,7 @@ impl XbergTemporalClient {
         &self,
         input: ExtractInput,
         config: &ExtractionConfig,
-    ) -> Result<(String, Option<String>, Option<String>)> {
+    ) -> TemporalResult<(String, Option<String>, Option<String>)> {
         let declared_mime = input.mime_type.clone();
         let filename_hint = input.filename.clone();
         match input.kind {
@@ -135,11 +162,7 @@ impl XbergTemporalClient {
                 let bytes = input.bytes.ok_or_else(|| {
                     XbergError::validation("ExtractInput with kind=bytes is missing `bytes` payload".to_string())
                 })?;
-                let (obj_ref, _) = self
-                    .store()
-                    .stage_input_bytes(Bytes::from(bytes))
-                    .await
-                    .map_err(map_err)?;
+                let (obj_ref, _) = self.store().stage_input_bytes(Bytes::from(bytes)).await?;
                 Ok((obj_ref.to_s3_uri(), filename_hint, declared_mime))
             }
             ExtractInputKind::Uri => {
@@ -148,21 +171,19 @@ impl XbergTemporalClient {
                     .ok_or_else(|| XbergError::validation("ExtractInput with kind=uri is missing `uri`".to_string()))?;
 
                 if uri.starts_with("s3://") {
-                    let _ = self.store().resolve_key(&uri).map_err(map_err)?;
+                    let _ = self.store().resolve_key(&uri)?;
                     let filename = filename_hint.or_else(|| uri.rsplit('/').next().map(ToString::to_string));
                     return Ok((uri, filename, declared_mime));
                 }
 
                 if !config.url.allow_local_file_inputs {
-                    return Err(XbergError::validation(
-                        "local filesystem path inputs are disabled by configuration",
-                    ));
+                    return Err(
+                        XbergError::validation("local filesystem path inputs are disabled by configuration").into(),
+                    );
                 }
                 let path = if uri.starts_with("file://") {
                     if !config.url.allow_file_uris {
-                        return Err(XbergError::validation(
-                            "file:// URI inputs are disabled by configuration",
-                        ));
+                        return Err(XbergError::validation("file:// URI inputs are disabled by configuration").into());
                     }
                     url::Url::parse(&uri)
                         .ok()
@@ -170,22 +191,43 @@ impl XbergTemporalClient {
                         .ok_or_else(|| XbergError::validation("invalid or non-local file URI"))?
                 } else {
                     if uri.contains("://") {
-                        return Err(XbergError::validation("unsupported input URI scheme"));
+                        return Err(XbergError::validation("unsupported input URI scheme").into());
                     }
                     Path::new(&uri).to_owned()
                 };
                 let raw = tokio::fs::read(&path).await.map_err(XbergError::Io)?;
                 let filename =
                     filename_hint.or_else(|| path.file_name().and_then(|n| n.to_str()).map(ToString::to_string));
-                let (obj_ref, _) = self
-                    .store()
-                    .stage_input_bytes(Bytes::from(raw))
-                    .await
-                    .map_err(map_err)?;
+                let (obj_ref, _) = self.store().stage_input_bytes(Bytes::from(raw)).await?;
                 Ok((obj_ref.to_s3_uri(), filename, declared_mime))
             }
         }
     }
+
+    async fn extract_input(
+        &self,
+        input: ExtractInput,
+        config: ExtractionConfig,
+    ) -> std::result::Result<ExtractionResult, ExtractionFailure> {
+        let started = Instant::now();
+        let extracted = if let Some(url) = is_http_uri(&input) {
+            self.extract_url(url.to_owned(), config).await
+        } else {
+            let (s3_uri, filename, declared_mime) = self
+                .resolve_input_to_s3(input, &config)
+                .await
+                .map_err(ExtractionFailure::while_preparing)?;
+            self.extract_from_s3(s3_uri, filename, declared_mime, config, None)
+                .await
+        };
+        let (_, mut result) = extracted.map_err(ExtractionFailure::while_extracting)?;
+        stamp_duration_ms(
+            &mut result.results,
+            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        );
+        Ok(result)
+    }
+
     async fn stage_batch_items(
         &self,
         inputs: Vec<ExtractInputWithOptions>,
@@ -198,7 +240,7 @@ impl XbergTemporalClient {
             let resolved = if let Some(url) = is_http_uri(&item.input) {
                 Ok((url.to_owned(), item.input.filename, item.input.mime_type))
             } else {
-                self.resolve_input_to_s3(item.input, &effective).await
+                self.resolve_input_to_s3(item.input, &effective).await.map_err(map_err)
             };
             let (uri, filename, declared_mime, preparation_error) = match resolved {
                 Ok((uri, filename, declared_mime)) => (uri, filename, declared_mime, None),
@@ -225,15 +267,13 @@ fn input_source(input: &ExtractInput) -> String {
     }
 }
 
-fn unreadable_input(source: String, error: &XbergError) -> ExtractionResult {
+fn failed_input(source: String, error: TemporalPipelineError) -> ExtractionResult {
+    let message = match error {
+        TemporalPipelineError::WorkflowFailed { reason, .. } => reason,
+        error => map_err(error).to_string(),
+    };
     ExtractionResult {
-        errors: vec![ExtractionErrorItem {
-            index: 0,
-            code: error.extraction_error_code(),
-            error_type: error.extraction_error_type().to_owned(),
-            source,
-            message: error.to_string(),
-        }],
+        errors: vec![workflow_error_item(0, source, message)],
         summary: ExtractionSummary {
             inputs: 1,
             errors: 1,
@@ -288,26 +328,10 @@ impl PipelineExecutor for XbergTemporalClient {
     }
 
     async fn extract_single(&self, input: ExtractInput, config: &ExtractionConfig) -> Result<ExtractionResult> {
-        let started = Instant::now();
-        let eff_config = apply_input_overrides(config, &input, None);
-        if let Some(url) = is_http_uri(&input) {
-            let (_wf_id, mut result) = self.extract_url(url.to_string(), eff_config).await.map_err(map_err)?;
-            stamp_duration_ms(
-                &mut result.results,
-                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            );
-            return Ok(result);
-        }
-        let (s3_uri, filename, declared_mime) = self.resolve_input_to_s3(input, &eff_config).await?;
-        let (_wf_id, mut result) = self
-            .extract_from_s3(s3_uri, filename, declared_mime, eff_config, None)
+        let effective = apply_input_overrides(config, &input, None);
+        self.extract_input(input, effective)
             .await
-            .map_err(map_err)?;
-        stamp_duration_ms(
-            &mut result.results,
-            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        );
-        Ok(result)
+            .map_err(ExtractionFailure::into_error)
     }
 
     async fn extract_with_layout_pages(
@@ -318,7 +342,7 @@ impl PipelineExecutor for XbergTemporalClient {
     ) -> Result<ExtractionResult> {
         let started = Instant::now();
         let eff_config = apply_input_overrides(config, &input, None);
-        let (s3_uri, filename, declared_mime) = self.resolve_input_to_s3(input, &eff_config).await?;
+        let (s3_uri, filename, declared_mime) = self.resolve_input_to_s3(input, &eff_config).await.map_err(map_err)?;
         let (_wf_id, mut result) = self
             .extract_from_s3(s3_uri, filename, declared_mime, eff_config, Some(pages))
             .await
@@ -342,13 +366,19 @@ impl PipelineExecutor for XbergTemporalClient {
         if inputs.len() == 1 {
             let single = inputs.into_iter().next().expect("one batch input");
             let effective = apply_input_overrides(config, &single.input, single.use_layout_for_markdown);
-            let mut input = single.input;
-            input.config = None;
-            let source = input_source(&input);
-            let mut result = match self.extract_single(input, &effective).await {
-                Err(error @ XbergError::Io(_)) => return Ok(unreadable_input(source, &error)),
-                outcome => outcome?,
+            let source = input_source(&single.input);
+            let cancellation = effective.cancel_token.clone();
+            let mut result = match self.extract_input(single.input, effective).await {
+                Ok(result) => result,
+                Err(ExtractionFailure::Input(_)) if cancellation.is_some_and(|token| token.is_cancelled()) => {
+                    return Err(XbergError::Cancelled);
+                }
+                Err(ExtractionFailure::Input(error)) => return Ok(failed_input(source, error)),
+                Err(ExtractionFailure::Service(error)) => return Err(map_err(error)),
             };
+            for error in &mut result.errors {
+                error.index = 0;
+            }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             stamp_batch_item_metadata(&mut result.results, 0, elapsed_ms);
             return Ok(result);
@@ -410,7 +440,10 @@ impl PipelineExecutor for XbergTemporalClient {
                     .await
                     .map_err(map_err);
             }
-            let (input_s3_uri, filename, declared_mime) = self.resolve_input_to_s3(single.input, &effective).await?;
+            let (input_s3_uri, filename, declared_mime) = self
+                .resolve_input_to_s3(single.input, &effective)
+                .await
+                .map_err(map_err)?;
             let input = ExtractionWorkflowInput {
                 input_s3_uri,
                 filename,

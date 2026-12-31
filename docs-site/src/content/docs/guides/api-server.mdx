@@ -140,6 +140,33 @@ curl -F "files=@scanned.pdf" \
 }
 ```
 
+A file that cannot be extracted does not fail the request, whether you send one
+file or many. The response is still `200`, and the file is listed in `errors`.
+Check `summary.errors` or `errors` before you use the results:
+
+```json title="Response for one corrupt file"
+{
+  "results": [],
+  "errors": [
+    {
+      "index": 0,
+      "code": 1017,
+      "error_type": "workflow_error",
+      "source": "corrupt.pdf",
+      "message": "Parsing error: xberg_native_pdf: failed to load bytes: Invalid cross-reference table"
+    }
+  ],
+  "summary": {
+    "inputs": 1,
+    "results": 0,
+    "errors": 1
+  }
+}
+```
+
+The request itself fails with an [error status](#error-handling) when it is
+invalid, or when Temporal or the object storage is unavailable.
+
 #### POST /extract-async
 
 Queue an extraction job and return immediately. Accepts the same multipart form

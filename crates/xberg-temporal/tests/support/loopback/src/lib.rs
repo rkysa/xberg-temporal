@@ -17,7 +17,10 @@ use axum::routing::{post, put};
 use temporalio_common::protos::temporal::api::history::v1::HistoryEvent;
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
-use xberg_temporal::{BlobStore, ObjectStoreBlobStore, RuntimeConfig, StorageConfig, TaskQueueConfig, TemporalConfig};
+use xberg_temporal::{
+    BlobStore, ObjectStoreBlobStore, RuntimeConfig, StorageConfig, TaskQueueConfig, TemporalConfig,
+    TemporalPipelineError,
+};
 
 const BUCKET: &str = "xberg-loopback";
 const NAMESPACE: &str = "default";
@@ -27,9 +30,17 @@ const WORKER_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
 type ClosingEvent = watch::Receiver<Option<HistoryEvent>>;
 
+#[derive(Clone, Copy)]
+enum Worker {
+    Running,
+    Absent,
+    FailingWith(fn() -> TemporalPipelineError),
+}
+
 struct Services {
     store: Arc<dyn BlobStore>,
     executions: Mutex<HashMap<String, ClosingEvent>>,
+    worker: Worker,
 }
 
 /// Temporal and S3 stand-ins on one loopback port, stopped on drop.
@@ -40,6 +51,20 @@ pub struct LoopbackServices {
 
 impl LoopbackServices {
     pub fn start() -> Self {
+        Self::launch(Worker::Running)
+    }
+
+    /// Accepts workflows that no worker ever picks up, so they stay open until they time out.
+    pub fn start_without_worker() -> Self {
+        Self::launch(Worker::Absent)
+    }
+
+    /// Fails every workflow with this activity error.
+    pub fn start_with_failing_worker(error: fn() -> TemporalPipelineError) -> Self {
+        Self::launch(Worker::FailingWith(error))
+    }
+
+    fn launch(worker: Worker) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a loopback port");
         listener.set_nonblocking(true).expect("make the listener non-blocking");
         let address = listener.local_addr().expect("read the loopback address");
@@ -52,6 +77,7 @@ impl LoopbackServices {
         let services = Arc::new(Services {
             store: Arc::new(ObjectStoreBlobStore::in_memory(BUCKET)),
             executions: Mutex::default(),
+            worker,
         });
         let router = Router::new()
             .route(

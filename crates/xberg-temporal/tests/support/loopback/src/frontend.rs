@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -15,12 +16,13 @@ use prost::Message;
 use temporalio_common::protos::temporal::api::history::v1::{History, HistoryEvent};
 use temporalio_common::protos::temporal::api::workflowservice::v1::{
     GetSystemInfoResponse, GetWorkflowExecutionHistoryRequest, GetWorkflowExecutionHistoryResponse,
-    StartWorkflowExecutionRequest, StartWorkflowExecutionResponse,
+    RequestCancelWorkflowExecutionRequest, RequestCancelWorkflowExecutionResponse, StartWorkflowExecutionRequest,
+    StartWorkflowExecutionResponse,
 };
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::{Services, pipeline};
+use crate::{NAMESPACE, Services, Worker, pipeline};
 
 const FRAME_HEADER_BYTES: usize = 5;
 
@@ -49,7 +51,12 @@ impl RpcError {
 pub async fn call(State(services): State<Arc<Services>>, Path(method): Path<String>, body: Bytes) -> Response {
     let reply = match method.as_str() {
         "GetSystemInfo" => Ok(GetSystemInfoResponse::default().encode_to_vec()),
-        "StartWorkflowExecution" => decode(&body).map(|request| start(services, request).encode_to_vec()),
+        "StartWorkflowExecution" => decode(&body)
+            .and_then(|request| start(services, request))
+            .map(|reply| reply.encode_to_vec()),
+        "RequestCancelWorkflowExecution" => decode(&body)
+            .and_then(|request| request_cancel(&services, request))
+            .map(|reply| reply.encode_to_vec()),
         "GetWorkflowExecutionHistory" => match decode(&body) {
             Ok(request) => closing_history(&services, request)
                 .await
@@ -61,7 +68,16 @@ pub async fn call(State(services): State<Arc<Services>>, Path(method): Path<Stri
     respond(reply)
 }
 
-fn start(services: Arc<Services>, request: StartWorkflowExecutionRequest) -> StartWorkflowExecutionResponse {
+fn start(
+    services: Arc<Services>,
+    request: StartWorkflowExecutionRequest,
+) -> Result<StartWorkflowExecutionResponse, RpcError> {
+    if request.namespace != NAMESPACE {
+        return Err(RpcError::NotFound(format!(
+            "Namespace {} is not found.",
+            request.namespace
+        )));
+    }
     let run_id = Uuid::new_v4().to_string();
     let (sender, receiver) = watch::channel(None);
     services
@@ -70,9 +86,26 @@ fn start(services: Arc<Services>, request: StartWorkflowExecutionRequest) -> Sta
         .expect("execution table lock")
         .insert(request.workflow_id.clone(), receiver);
     let store = Arc::clone(&services.store);
+    let worker = services.worker;
     let execution_run_id = run_id.clone();
+    let execution_timeout = request
+        .workflow_execution_timeout
+        .and_then(|timeout| Duration::try_from(timeout).ok())
+        .filter(|timeout| !timeout.is_zero());
     tokio::spawn(async move {
-        let (event_type, attributes) = pipeline::run(store, request, execution_run_id).await;
+        let execution = async {
+            match worker {
+                Worker::Running => pipeline::run(store, request, execution_run_id).await,
+                Worker::Absent => std::future::pending().await,
+                Worker::FailingWith(error) => pipeline::failed(&error()),
+            }
+        };
+        let (event_type, attributes) = match execution_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, execution)
+                .await
+                .unwrap_or_else(|_| pipeline::timed_out()),
+            None => execution.await,
+        };
         let event = HistoryEvent {
             event_id: 1,
             event_type: event_type as i32,
@@ -81,10 +114,27 @@ fn start(services: Arc<Services>, request: StartWorkflowExecutionRequest) -> Sta
         };
         sender.send_replace(Some(event));
     });
-    StartWorkflowExecutionResponse {
+    Ok(StartWorkflowExecutionResponse {
         run_id,
         started: true,
         ..Default::default()
+    })
+}
+
+fn request_cancel(
+    services: &Services,
+    request: RequestCancelWorkflowExecutionRequest,
+) -> Result<RequestCancelWorkflowExecutionResponse, RpcError> {
+    let workflow_id = request.workflow_execution.unwrap_or_default().workflow_id;
+    if services
+        .executions
+        .lock()
+        .expect("execution table lock")
+        .contains_key(&workflow_id)
+    {
+        Ok(RequestCancelWorkflowExecutionResponse::default())
+    } else {
+        Err(RpcError::NotFound(format!("no workflow {workflow_id}")))
     }
 }
 

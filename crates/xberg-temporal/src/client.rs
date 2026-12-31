@@ -7,19 +7,20 @@ use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use temporalio_client::errors::WorkflowInteractionError;
+use temporalio_client::errors::{WorkflowGetResultError, WorkflowInteractionError};
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, TlsOptions, Url, WorkflowCancelOptions,
     WorkflowDescribeOptions, WorkflowExecutionStatus, WorkflowGetResultOptions, WorkflowQueryOptions,
     WorkflowStartOptions,
 };
 use temporalio_common::MemoValues;
+use temporalio_common::error::IncomingError;
 use uuid::Uuid;
 use xberg::core::config::{ExtractionConfig, ExtractionResult};
 use xberg::engine::seams::AsyncExtractionOptions;
 
 use crate::config::{RuntimeConfig, TaskQueueConfig, TemporalConfig};
-use crate::error::{TemporalPipelineError, TemporalResult};
+use crate::error::{TemporalPipelineError, TemporalResult, is_service_error_type};
 use crate::storage::{BlobStore, ObjectStoreBlobStore};
 use crate::types::{
     BatchDocumentItem, BatchExtractionWorkflowInput, BatchExtractionWorkflowOutput, ChunkTextWorkflowInput,
@@ -37,6 +38,38 @@ fn rfc3339(time: SystemTime) -> String {
     jiff::Timestamp::try_from(time)
         .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
         .to_string()
+}
+
+fn workflow_error(workflow_id: &str, error: WorkflowGetResultError) -> TemporalPipelineError {
+    let reason = match error {
+        WorkflowGetResultError::Cancelled { .. } => return xberg::XbergError::Cancelled.into(),
+        WorkflowGetResultError::TimedOut => error.to_string(),
+        WorkflowGetResultError::Failed(failure) => {
+            let cause = root_cause(&failure);
+            let reason = cause.failure().message.clone();
+            if matches!(cause, IncomingError::Application(failure) if failure.type_name().is_some_and(is_service_error_type))
+            {
+                return TemporalPipelineError::Temporal(format!("workflow '{workflow_id}' failed: {reason}"));
+            }
+            reason
+        }
+        error => return TemporalPipelineError::Temporal(format!("workflow '{workflow_id}' failed: {error}")),
+    };
+    TemporalPipelineError::WorkflowFailed {
+        workflow_id: workflow_id.to_owned(),
+        reason,
+    }
+}
+
+fn root_cause(failure: &IncomingError) -> &IncomingError {
+    let mut cause = failure;
+    while !matches!(cause, IncomingError::Application(_)) {
+        match cause.cause() {
+            Some(next) if !next.failure().message.is_empty() => cause = next,
+            _ => break,
+        }
+    }
+    cause
 }
 
 /// Normalized status of a Temporal extraction workflow job (for REST `GET /jobs/{id}`,
@@ -273,7 +306,7 @@ impl XbergTemporalClient {
         let output: ExtractionWorkflowOutput = handle
             .get_result(WorkflowGetResultOptions::default())
             .await
-            .map_err(|e| TemporalPipelineError::Temporal(format!("workflow '{workflow_id}' failed: {e}")))?;
+            .map_err(|error| workflow_error(workflow_id, error))?;
         self.load_result_from_s3(&output.result_s3_uri).await
     }
 
@@ -396,7 +429,7 @@ impl XbergTemporalClient {
                 handle
                     .get_result(WorkflowGetResultOptions::default())
                     .await
-                    .map_err(|e| TemporalPipelineError::Temporal(format!("URL workflow '{wf_id}' failed: {e}")))
+                    .map_err(|error| workflow_error(&wf_id, error))
             })
             .await?;
         let res = self.load_result_from_s3(&out.result_s3_uri).await?;

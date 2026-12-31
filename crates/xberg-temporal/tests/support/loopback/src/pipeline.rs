@@ -10,22 +10,61 @@ use serde::de::DeserializeOwned;
 use temporalio_common::protos::temporal::api::common::v1::{Payload, Payloads};
 use temporalio_common::protos::temporal::api::enums::v1::EventType;
 use temporalio_common::protos::temporal::api::failure::v1::failure::FailureInfo;
-use temporalio_common::protos::temporal::api::failure::v1::{ApplicationFailureInfo, Failure};
+use temporalio_common::protos::temporal::api::failure::v1::{ActivityFailureInfo, ApplicationFailureInfo, Failure};
 use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
 use temporalio_common::protos::temporal::api::history::v1::{
     WorkflowExecutionCompletedEventAttributes, WorkflowExecutionFailedEventAttributes,
+    WorkflowExecutionTimedOutEventAttributes,
 };
 use temporalio_common::protos::temporal::api::workflowservice::v1::StartWorkflowExecutionRequest;
 use uuid::Uuid;
 use xberg_temporal::activities::XbergActivities;
 use xberg_temporal::types::{
     BatchExtractionWorkflowInput, BatchExtractionWorkflowOutput, BatchItemOutcome, EmbeddedImageOcrActivityInput,
-    ExtractFormatActivityInput, ExtractionWorkflowInput, ExtractionWorkflowOutput, FinalizeActivityInput,
-    IngestPlanActivityInput, PostProcessActivityInput, SpecializedActivityInput, SpecializedWorkflowInput,
+    ExtractFormatActivityInput, ExtractionWorkflowInput, ExtractionWorkflowOutput, FetchUrlActivityInput,
+    FinalizeActivityInput, IngestPlanActivityInput, MergeUrlResultsActivityInput, PostProcessActivityInput,
+    SpecializedActivityInput, SpecializedWorkflowInput, UrlChildOutcome, UrlIngestionWorkflowInput,
+    UrlIngestionWorkflowOutput,
 };
 use xberg_temporal::{BlobStore, TemporalPipelineError, TemporalResult};
 
 const OFFLOADED_PAYLOAD_ENCODING: &[u8] = b"binary/xberg-s3-reference-v1";
+const CHILD_WORKFLOW_FAILED: &str = "Child workflow failed: Child Workflow execution failed";
+
+fn activity_failure(error: &TemporalPipelineError) -> Failure {
+    let cause = Failure {
+        message: error.to_string(),
+        failure_info: Some(FailureInfo::ApplicationFailureInfo(ApplicationFailureInfo {
+            r#type: error.error_type_name().to_owned(),
+            non_retryable: true,
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    Failure {
+        message: "Activity task failed".to_owned(),
+        cause: Some(Box::new(cause)),
+        failure_info: Some(FailureInfo::ActivityFailureInfo(ActivityFailureInfo::default())),
+        ..Default::default()
+    }
+}
+
+pub fn failed(error: &TemporalPipelineError) -> (EventType, Attributes) {
+    (
+        EventType::WorkflowExecutionFailed,
+        Attributes::WorkflowExecutionFailedEventAttributes(WorkflowExecutionFailedEventAttributes {
+            failure: Some(activity_failure(error)),
+            ..Default::default()
+        }),
+    )
+}
+
+pub fn timed_out() -> (EventType, Attributes) {
+    (
+        EventType::WorkflowExecutionTimedOut,
+        Attributes::WorkflowExecutionTimedOutEventAttributes(WorkflowExecutionTimedOutEventAttributes::default()),
+    )
+}
 
 pub async fn run(
     store: Arc<dyn BlobStore>,
@@ -40,21 +79,7 @@ pub async fn run(
                 ..Default::default()
             }),
         ),
-        Err(error) => (
-            EventType::WorkflowExecutionFailed,
-            Attributes::WorkflowExecutionFailedEventAttributes(WorkflowExecutionFailedEventAttributes {
-                failure: Some(Failure {
-                    message: error.to_string(),
-                    failure_info: Some(FailureInfo::ApplicationFailureInfo(ApplicationFailureInfo {
-                        r#type: error.error_type_name().to_owned(),
-                        non_retryable: true,
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        ),
+        Err(error) => failed(&error),
     }
 }
 
@@ -78,6 +103,10 @@ async fn dispatch(
         "xberg.BatchExtractionWorkflow" => {
             let input = decode(&store, input).await?;
             encode(&extract_batch(&activities, workflow_id, input).await)
+        }
+        "xberg.UrlIngestionWorkflow" => {
+            let input = decode(&store, input).await?;
+            encode(&ingest_url(&activities, workflow_id, input).await?)
         }
         "xberg.SpecializedExtractionWorkflow" => {
             let request: SpecializedWorkflowInput = decode(&store, input).await?;
@@ -185,6 +214,63 @@ async fn extract_document(
     })
 }
 
+async fn ingest_url(
+    activities: &XbergActivities,
+    workflow_id: String,
+    input: UrlIngestionWorkflowInput,
+) -> TemporalResult<UrlIngestionWorkflowOutput> {
+    let UrlIngestionWorkflowInput {
+        url, config, queues, ..
+    } = input;
+    let fetched = activities
+        .fetch_url_inner(FetchUrlActivityInput {
+            url: url.clone(),
+            config: config.clone(),
+        })
+        .await?;
+    let mut children = Vec::with_capacity(fetched.items.len());
+    for (index, item) in fetched.items.into_iter().enumerate() {
+        let document = ExtractionWorkflowInput {
+            input_s3_uri: item.input_s3_uri,
+            declared_mime: item.mime_type,
+            filename: item.filename,
+            config: config.clone(),
+            layout_pages: None,
+            archive_plan_s3_key: None,
+            queues: queues.clone(),
+        };
+        let child_id = format!("{workflow_id}-url-{index}");
+        let output = extract_document(activities, child_id, Uuid::new_v4().to_string(), document).await;
+        children.push(UrlChildOutcome {
+            index,
+            source_url: item.source_url,
+            is_downloaded_document: item.is_downloaded_document,
+            status_code: item.status_code,
+            error: output.is_err().then(|| CHILD_WORKFLOW_FAILED.to_owned()),
+            result_s3_uri: output.ok().map(|output| output.result_s3_uri),
+        });
+    }
+    let merged = activities
+        .merge_url_results_inner(MergeUrlResultsActivityInput {
+            workflow_id: workflow_id.clone(),
+            source_url: url,
+            children,
+            crawl_final_urls: fetched.crawl_final_urls,
+            crawl_redirect_count: fetched.crawl_redirect_count,
+            crawl_unique_normalized_urls: fetched.crawl_unique_normalized_urls,
+            pages_crawled: fetched.pages_crawled,
+            documents_downloaded: fetched.documents_downloaded,
+            crawl_error: fetched.crawl_error,
+        })
+        .await?;
+    Ok(UrlIngestionWorkflowOutput {
+        workflow_id,
+        result_s3_uri: merged.result_s3_uri,
+        succeeded: merged.succeeded,
+        failed: merged.failed,
+    })
+}
+
 async fn extract_batch(
     activities: &XbergActivities,
     workflow_id: String,
@@ -198,39 +284,51 @@ async fn extract_batch(
     } = input;
     let children = items.into_iter().enumerate().map(|(index, item)| {
         let child_id = format!("{workflow_id}-item-{index}");
-        let source = item.source;
-        let document = ExtractionWorkflowInput {
-            input_s3_uri: item.input_s3_uri,
-            declared_mime: item.declared_mime,
-            filename: item.filename,
-            config: item.config_override.unwrap_or_else(|| config.clone()),
-            layout_pages: item.layout_pages,
-            archive_plan_s3_key: None,
-            queues: queues.clone(),
-        };
+        let config = item.config_override.unwrap_or_else(|| config.clone());
+        let queues = queues.clone();
         async move {
-            let outcome = match item.preparation_error {
-                Some(error) => Err(error),
-                None => extract_document(activities, child_id.clone(), Uuid::new_v4().to_string(), document)
-                    .await
-                    .map_err(|error| error.to_string()),
-            };
-            let (output, error) = match outcome {
-                Ok(output) => (Some(output), None),
-                Err(error) => (None, Some(error)),
-            };
-            BatchItemOutcome {
+            let mut outcome = BatchItemOutcome {
                 index,
-                workflow_id: child_id,
-                output,
+                workflow_id: child_id.clone(),
+                output: None,
                 url_output: None,
-                error,
-                source,
+                error: item.preparation_error,
+                source: item.source,
+            };
+            if outcome.error.is_some() {
+                return outcome;
             }
+            let is_url = item.input_s3_uri.starts_with("http://") || item.input_s3_uri.starts_with("https://");
+            if is_url {
+                let url = UrlIngestionWorkflowInput {
+                    url: item.input_s3_uri,
+                    config,
+                    max_concurrency,
+                    queues,
+                };
+                outcome.url_output = ingest_url(activities, child_id, url).await.ok();
+            } else {
+                let document = ExtractionWorkflowInput {
+                    input_s3_uri: item.input_s3_uri,
+                    declared_mime: item.declared_mime,
+                    filename: item.filename,
+                    config,
+                    layout_pages: item.layout_pages,
+                    archive_plan_s3_key: None,
+                    queues,
+                };
+                outcome.output = extract_document(activities, child_id, Uuid::new_v4().to_string(), document)
+                    .await
+                    .ok();
+            }
+            if outcome.output.is_none() && outcome.url_output.is_none() {
+                outcome.error = Some(CHILD_WORKFLOW_FAILED.to_owned());
+            }
+            outcome
         }
     });
     let items: Vec<_> = stream::iter(children).buffered(max_concurrency.max(1)).collect().await;
-    let succeeded = items.iter().filter(|item| item.output.is_some()).count();
+    let succeeded = items.iter().filter(|item| item.error.is_none()).count();
     BatchExtractionWorkflowOutput {
         failed: items.len() - succeeded,
         workflow_id,
