@@ -146,7 +146,7 @@ S3_PREFIX=
 - [x] Add ignored live E2E test suite (`crates/xberg-temporal/tests/live_temporal_e2e.rs`).
 
 ### Phase 5: Full-Pipeline Migration, Full-Feature Build (`--features all`) & Live Verification
-- [x] **Credential Handoff & Provisioning:** Verified `.env` (`TEMPORAL_ADDRESS=http://100.88.152.92:7233`, `S3_ENDPOINT=http://100.88.152.92:9000`) and created MinIO bucket `xberg` (HTTP 200).
+- [x] **Credential Handoff & Provisioning:** Verified `.env` (`TEMPORAL_ADDRESS=http://<temporal-host>:7233`, `S3_ENDPOINT=http://<minio-host>:9000`) and created MinIO bucket `xberg` (HTTP 200).
 - [x] **All Remaining Local Pipelines Migrated to Temporal (Zero Production Local Fallbacks):**
   - `UrlIngestionWorkflow` (`xberg.fetch_url` + child `DocumentExtractionWorkflow` fan-out + `xberg.merge_url_results`) for `http://`/`https://` crawling via `crawlberg`.
   - Recursive archive fan-out (`zip`, `tar`, `7z`, `gz`) via `xberg.unpack_archive` -> child `DocumentExtractionWorkflow`s (with decremented `max_archive_depth`) -> `xberg.merge_archive_children`.

@@ -33,7 +33,7 @@ pub fn init_temporal_executor(config: &ExtractionConfig) -> Result<Arc<XbergTemp
 }
 
 /// Run the Temporal worker (`xberg worker --queues all|cpu,ocr,llm,embed`).
-pub fn worker_command(queues: String) -> Result<()> {
+pub fn worker_command(queues: Option<String>) -> Result<()> {
     let cfg = RuntimeConfig::from_env().context(
         "Temporal + S3/MinIO configuration is required to run a worker. Set TEMPORAL_ADDRESS and S3_BUCKET (see .env.example).",
     )?;
@@ -44,7 +44,7 @@ pub fn worker_command(queues: String) -> Result<()> {
         .build()
         .context("Failed to create Tokio worker runtime")?;
 
-    rt.block_on(run_worker(&cfg, WorkerRunOptions { queue_selector: queues }))
+    rt.block_on(run_worker(&cfg, WorkerRunOptions::from_env(queues)))
         .map_err(|e| anyhow::anyhow!("Temporal worker exited with error: {e}"))
 }
 

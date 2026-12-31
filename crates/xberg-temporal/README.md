@@ -13,6 +13,8 @@ All workflows are started on the `xberg-cpu` task queue and dynamically dispatch
 | `xberg-llm` (`XBERG_TEMPORAL_LLM_QUEUE`) | `liter-llm` schema-driven structured extraction (independent rate-limit/5xx retry policy) |
 | `xberg-embed` (`XBERG_TEMPORAL_EMBED_QUEUE`) | Finalization with ONNX/API embeddings, reranking, and standalone `EmbedTextWorkflow` |
 
+`xberg worker` polls the queues given by `--queues`, else by `XBERG_TEMPORAL_QUEUES` (process environment, then `.env`), else all four. Blank values count as unset.
+
 ### Registered Workflows
 - **`xberg.DocumentExtractionWorkflow`** (`ExtractionWorkflowInput` → `ExtractionWorkflowOutput`)
   - 6-stage pipeline: `ingest_and_plan` → `extract_format` (or recursive archive fan-out via `unpack_archive` + child `DocumentExtractionWorkflow`s + `merge_archive_children`) → conditional `process_embedded_images` → atomic `postprocess_redact_render` → conditional `structured_llm_extract` → `chunk_embed_finalize`.

@@ -460,9 +460,11 @@ enum Commands {
 
     /// Start a Temporal worker process polling Xberg task queues.
     Worker {
-        /// Task queues to poll: "all" (default) or comma-separated aliases/names (e.g. "cpu,ocr", "llm", "embed").
-        #[arg(long, default_value = "all")]
-        queues: String,
+        /// Task queues to poll: "all" or comma-separated aliases/names (e.g. "cpu,ocr", "llm", "embed").
+        /// Precedence: this flag > XBERG_TEMPORAL_QUEUES in the environment > the same key in
+        /// `.env` > "all" (default).
+        #[arg(long)]
+        queues: Option<String>,
     },
 
     /// Inspect or cancel Temporal extraction jobs.
