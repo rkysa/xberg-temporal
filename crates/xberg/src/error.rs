@@ -555,7 +555,7 @@ impl XbergError {
     /// `core::config::extraction::types::ExtractionErrorItem::error_type`; do not duplicate this
     /// match elsewhere.
     #[cfg_attr(alef, alef(skip))]
-    pub(crate) fn extraction_error_type(&self) -> &'static str {
+    pub fn extraction_error_type(&self) -> &'static str {
         match self {
             XbergError::Io(_) => "io",
             XbergError::Parsing { .. } => "parsing",
@@ -586,7 +586,7 @@ impl XbergError {
     /// `core::config::extraction::types::ExtractionErrorItem::code`; do not duplicate this match
     /// elsewhere.
     #[cfg_attr(alef, alef(skip))]
-    pub(crate) fn extraction_error_code(&self) -> u32 {
+    pub fn extraction_error_code(&self) -> u32 {
         match self {
             XbergError::Io(_) => 1000,
             XbergError::Parsing { .. } => 1001,

@@ -768,6 +768,7 @@ impl BatchExtractionWorkflow {
                     output: None,
                     url_output: None,
                     error: item.preparation_error.clone(),
+                    source: item.source.clone(),
                 };
                 if outcome.error.is_some() {
                     started_children.push(std::future::ready(outcome).boxed_local());
