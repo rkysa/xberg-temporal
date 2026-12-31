@@ -118,7 +118,8 @@ pub struct SpecializedWorkflowInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct SpecializedActivityInput {
+#[doc(hidden)]
+pub struct SpecializedActivityInput {
     pub workflow_id: String,
     pub request: SpecializedWorkflowInput,
 }

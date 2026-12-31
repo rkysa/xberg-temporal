@@ -46,9 +46,11 @@ pub(super) fn block_on_extract_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loopback_executor::install_loopback_executor;
 
     #[test]
     fn repeated_single_extractions_reuse_the_shared_runtime() {
+        install_loopback_executor();
         for _ in 0..2 {
             let input = ExtractInput::from_bytes(b"hello".to_vec(), "text/plain", None);
             let output = block_on_extract(input, &ExtractionConfig::default()).unwrap();
@@ -59,6 +61,7 @@ mod tests {
 
     #[test]
     fn batch_extraction_runs_on_the_shared_runtime() {
+        install_loopback_executor();
         let inputs = ["first", "second"]
             .map(|text| {
                 ExtractInputWithOptions::new(ExtractInput::from_bytes(text.as_bytes().to_vec(), "text/plain", None))

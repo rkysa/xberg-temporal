@@ -13,27 +13,13 @@
 #![allow(clippy::bool_assert_comparison)]
 
 use std::path::PathBuf;
-use std::process::Command;
 use tempfile::TempDir;
 
-/// Get the path to the xberg binary.
-fn get_binary_path() -> String {
-    env!("CARGO_BIN_EXE_xberg").to_string()
-}
+mod cli;
+mod fixtures;
 
-/// Get the test_documents directory path.
-fn get_test_documents_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.parent().unwrap().parent().unwrap().join("test_documents")
-}
-
-/// Get a test file path relative to test_documents/.
-fn get_test_file(relative_path: &str) -> String {
-    get_test_documents_dir()
-        .join(relative_path)
-        .to_string_lossy()
-        .to_string()
-}
+use cli::xberg;
+use fixtures::fixture;
 
 /// Helper to create a temporary config file with specified content.
 fn create_test_config(dir: &TempDir, name: &str, content: &str) -> PathBuf {
@@ -79,13 +65,8 @@ fn to_base64(input: &str) -> String {
 
 #[test]
 fn test_cli_config_json_inline() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args([
             "extract",
             test_file.as_str(),
@@ -107,16 +88,11 @@ fn test_cli_config_json_inline() {
 
 #[test]
 fn test_cli_config_json_base64() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let json_config = r#"{"use_cache": false}"#;
     let base64_config = to_base64(json_config);
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args([
             "extract",
             test_file.as_str(),
@@ -138,12 +114,7 @@ fn test_cli_config_json_base64() {
 
 #[test]
 fn test_cli_flag_precedence() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
 
     let config_content = r#"
@@ -154,7 +125,7 @@ max_chars = 1024
 "#;
     let config_path = create_test_config(&temp_dir, "config.toml", config_content);
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args([
             "extract",
             test_file.as_str(),
@@ -175,16 +146,11 @@ max_chars = 1024
 
 #[test]
 fn test_cli_output_format_all_variants() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let formats = vec!["plain", "markdown", "djot", "html"];
 
     for format in formats {
-        let output = Command::new(get_binary_path())
+        let output = xberg()
             .args(["extract", test_file.as_str(), "--output-format", format])
             .output()
             .unwrap_or_else(|_| panic!("Failed to execute extract with --output-format {}", format));
@@ -203,13 +169,8 @@ fn test_cli_output_format_all_variants() {
 
 #[test]
 fn test_cli_result_format() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output_text = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output_text = xberg()
         .args(["extract", test_file.as_str(), "--format", "text"])
         .output()
         .expect("Failed to execute extract with --format text");
@@ -223,7 +184,7 @@ fn test_cli_result_format() {
     let text_content = String::from_utf8_lossy(&output_text.stdout);
     assert!(!text_content.is_empty(), "Text output should not be empty");
 
-    let output_json = Command::new(get_binary_path())
+    let output_json = xberg()
         .args(["extract", test_file.as_str(), "--format", "json"])
         .output()
         .expect("Failed to execute extract with --format json");
@@ -264,13 +225,8 @@ fn test_cli_result_format() {
 
 #[test]
 fn test_cli_content_format_deprecated_warning() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args(["extract", test_file.as_str(), "--content-format", "plain"])
         .output()
         .expect("Failed to execute extract with --content-format");
@@ -285,12 +241,7 @@ fn test_cli_content_format_deprecated_warning() {
 
 #[test]
 fn test_cli_config_merge_scenarios() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
 
     let config_content = r#"
@@ -301,7 +252,7 @@ max_chars = 1024
 "#;
     let config_path = create_test_config(&temp_dir, "base.toml", config_content);
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args([
             "extract",
             test_file.as_str(),
@@ -322,13 +273,8 @@ max_chars = 1024
 
 #[test]
 fn test_cli_invalid_json_error() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args([
             "extract",
             test_file.as_str(),
@@ -349,12 +295,7 @@ fn test_cli_invalid_json_error() {
 
 #[test]
 fn test_cli_conflicts() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let temp_dir = TempDir::new().expect("Failed to create temp directory");
     let config_content = "use_cache = true\n";
     let config_path = create_test_config(&temp_dir, "config.toml", config_content);
@@ -362,7 +303,7 @@ fn test_cli_conflicts() {
     let json_config = r#"{"use_cache": false}"#;
     let base64_config = to_base64(json_config);
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args([
             "extract",
             test_file.as_str(),
@@ -381,13 +322,8 @@ fn test_cli_conflicts() {
 
 #[test]
 fn test_cli_real_extraction() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args([
             "extract",
             test_file.as_str(),
@@ -431,13 +367,8 @@ fn test_cli_real_extraction() {
 
 #[test]
 fn test_cli_empty_config_json() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args(["extract", test_file.as_str(), "--config-json", "{}"])
         .output()
         .expect("Failed to execute with empty JSON config");
@@ -447,13 +378,8 @@ fn test_cli_empty_config_json() {
 
 #[test]
 fn test_cli_multiple_output_format_variants() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args(["extract", test_file.as_str(), "--output-format", "MARKDOWN"])
         .output()
         .expect("Failed to execute");
@@ -463,12 +389,7 @@ fn test_cli_multiple_output_format_variants() {
 
 #[test]
 fn test_cli_config_json_with_nested_objects() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        eprintln!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let complex_config = r#"
 {
     "use_cache": false,
@@ -480,7 +401,7 @@ fn test_cli_config_json_with_nested_objects() {
 }
 "#;
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", test_file.as_str(), "--config-json", complex_config])
         .output()
         .expect("Failed to execute with nested JSON config");

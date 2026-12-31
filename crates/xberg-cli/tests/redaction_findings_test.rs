@@ -4,14 +4,19 @@
 
 #![cfg(feature = "redaction")]
 
+mod cli;
+
 use std::io::Write;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
+
+use cli::xberg;
 
 const DOCUMENT: &str = "Zarnak Quorlim moved to Quorlim City.";
 const PRESIDIO: &str = r#"[{"entity_type": "PERSON", "start": 0, "end": 14, "score": 0.85}]"#;
 
-fn xberg(args: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_xberg"))
+fn xberg_with_stdin(args: &[&str], stdin: &str) -> Output {
+    let mut cli = xberg();
+    let mut child = cli
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -49,7 +54,7 @@ fn assert_redacted(output: &Output) {
 fn should_redact_findings_read_from_stdin() {
     let (_directory, path) = document();
 
-    let output = xberg(
+    let output = xberg_with_stdin(
         &["extract", &path, "--no-config-discovery", "--redaction-findings", "-"],
         PRESIDIO,
     );
@@ -63,7 +68,7 @@ fn should_redact_findings_read_from_a_file() {
     let findings = directory.path().join("findings.jsonl");
     std::fs::write(&findings, format!("{}\n", &PRESIDIO[1..PRESIDIO.len() - 1])).expect("write findings");
 
-    let output = xberg(
+    let output = xberg_with_stdin(
         &[
             "extract",
             &path,
@@ -79,7 +84,7 @@ fn should_redact_findings_read_from_a_file() {
 
 #[test]
 fn should_refuse_to_read_both_the_document_and_the_findings_from_stdin() {
-    let output = xberg(
+    let output = xberg_with_stdin(
         &[
             "extract",
             "--stdin",
@@ -99,7 +104,7 @@ fn should_refuse_to_read_both_the_document_and_the_findings_from_stdin() {
 fn should_fail_on_a_finding_it_cannot_resolve() {
     let (_directory, path) = document();
 
-    let output = xberg(
+    let output = xberg_with_stdin(
         &["extract", &path, "--no-config-discovery", "--redaction-findings", "-"],
         r#"[{"entity_type": "PERSON", "start": 0, "end": 400}]"#,
     );

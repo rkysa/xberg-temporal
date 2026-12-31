@@ -1,0 +1,25 @@
+[package]
+name = "xberg-temporal-loopback"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio"] }
+bytes.workspace = true
+flate2.workspace = true
+futures.workspace = true
+http-body = "1"
+http-body-util = "0.1"
+prost = "0.14"
+serde.workspace = true
+serde_json.workspace = true
+temporalio-common = "1"
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+xberg-temporal.workspace = true

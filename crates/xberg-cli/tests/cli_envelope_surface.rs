@@ -9,43 +9,15 @@
 //! - `xberg formats` reported the core's static format catalogue, which is not feature-gated,
 //!   so it advertised formats the binary cannot extract.
 //!
-//! The binary under test is located via `CARGO_BIN_EXE_xberg`, which Cargo builds with the same
-//! feature set as this test target. Nothing here shells out to `cargo`.
+//! Cargo builds the binary under test with the same feature set as this test target.
 
 #![allow(clippy::print_stdout, clippy::print_stderr)] // ~keep: test binaries print by design; org logging policy exempts tests
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod cli;
+mod fixtures;
 
-/// Path to the `xberg` binary built for this test target.
-fn xberg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_xberg")
-}
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/xberg-cli parent")
-        .parent()
-        .expect("crates parent")
-        .to_path_buf()
-}
-
-fn text_fixture() -> PathBuf {
-    repo_root().join("test_documents").join("text").join("fake_text.txt")
-}
-
-fn docx_fixture() -> PathBuf {
-    repo_root().join("test_documents").join("docx").join("word_tables.docx")
-}
-
-fn require(path: &Path) {
-    assert!(
-        path.is_file(),
-        "fixture missing at {} — this test must not silently pass",
-        path.display()
-    );
-}
+use cli::xberg;
+use fixtures::fixture;
 
 struct Output {
     stdout: String,
@@ -54,7 +26,7 @@ struct Output {
 }
 
 fn run(args: &[&str]) -> Output {
-    let output = Command::new(xberg_bin())
+    let output = xberg()
         .args(args)
         .output()
         .unwrap_or_else(|error| panic!("failed to run `xberg {}`: {error}", args.join(" ")));
@@ -69,10 +41,9 @@ fn run(args: &[&str]) -> Output {
 /// the document.
 #[test]
 fn extract_text_keeps_stdout_free_of_envelope_output() {
-    let fixture = text_fixture();
-    require(&fixture);
+    let input = fixture("simple.txt");
 
-    let output = run(&["extract", &fixture.to_string_lossy()]);
+    let output = run(&["extract", &input]);
 
     assert!(output.success, "extraction failed: {}", output.stderr);
     assert!(
@@ -90,10 +61,9 @@ fn extract_text_keeps_stdout_free_of_envelope_output() {
 /// The envelope fields that text mode used to discard must be reported on `stderr`.
 #[test]
 fn extract_text_reports_the_extraction_envelope_on_stderr() {
-    let fixture = text_fixture();
-    require(&fixture);
+    let input = fixture("simple.txt");
 
-    let output = run(&["extract", &fixture.to_string_lossy()]);
+    let output = run(&["extract", &input]);
 
     assert!(output.success, "extraction failed: {}", output.stderr);
     assert!(
@@ -116,10 +86,9 @@ fn extract_text_reports_the_extraction_envelope_on_stderr() {
 /// TOON output must carry the same timing envelope the JSON path emits.
 #[test]
 fn extract_toon_includes_the_timing_envelope() {
-    let fixture = text_fixture();
-    require(&fixture);
+    let input = fixture("simple.txt");
 
-    let output = run(&["extract", &fixture.to_string_lossy(), "--format", "toon"]);
+    let output = run(&["extract", &input, "--format", "toon"]);
 
     assert!(output.success, "extraction failed: {}", output.stderr);
     for field in ["extraction_time_ms", "peak_memory_bytes"] {
@@ -139,10 +108,9 @@ fn extract_toon_includes_the_timing_envelope() {
 /// The JSON envelope already carried timing; this pins it so the TOON fix cannot regress it.
 #[test]
 fn extract_json_includes_the_timing_envelope() {
-    let fixture = text_fixture();
-    require(&fixture);
+    let input = fixture("simple.txt");
 
-    let output = run(&["extract", &fixture.to_string_lossy(), "--format", "json"]);
+    let output = run(&["extract", &input, "--format", "json"]);
 
     assert!(output.success, "extraction failed: {}", output.stderr);
     let parsed: serde_json::Value =
@@ -165,8 +133,7 @@ fn extract_json_includes_the_timing_envelope() {
 /// feature combination.
 #[test]
 fn formats_command_agrees_with_actual_extraction_capability() {
-    let fixture = docx_fixture();
-    require(&fixture);
+    let input = fixture("picture.docx");
 
     let listed = run(&["formats", "--format", "json"]);
     assert!(listed.success, "`xberg formats` failed: {}", listed.stderr);
@@ -178,7 +145,7 @@ fn formats_command_agrees_with_actual_extraction_capability() {
         .iter()
         .any(|entry| entry.get("extension").and_then(serde_json::Value::as_str) == Some("docx"));
 
-    let extracted = run(&["extract", &fixture.to_string_lossy()]);
+    let extracted = run(&["extract", &input]);
 
     assert_eq!(
         advertises_docx, extracted.success,

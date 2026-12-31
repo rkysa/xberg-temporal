@@ -64,6 +64,8 @@ mod input;
 #[cfg(any(target_os = "macos", test))]
 mod large_blocks;
 mod logging;
+#[cfg(test)]
+mod loopback_executor;
 mod output;
 mod peak_memory;
 mod style;

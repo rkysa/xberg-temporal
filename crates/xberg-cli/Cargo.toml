@@ -257,6 +257,7 @@ bytes = { workspace = true }
 tempfile = { workspace = true }
 ureq = { version = "3.5", features = ["json"] }
 xberg-child-test = { workspace = true }
+xberg-temporal-loopback = { workspace = true }
 
 [lints]
 workspace = true

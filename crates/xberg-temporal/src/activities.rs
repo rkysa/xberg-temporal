@@ -514,7 +514,7 @@ impl XbergActivities {
         snapshot.save_to_store(&self.store, &key).await
     }
 
-    async fn extract_specialized_inner(&self, input: SpecializedActivityInput) -> TemporalResult<String> {
+    pub async fn extract_specialized_inner(&self, input: SpecializedActivityInput) -> TemporalResult<String> {
         let request = input.request.document;
         let key = self.store.resolve_key(&request.input_s3_uri)?;
         let bytes = self.store.get_bytes(&key).await?;

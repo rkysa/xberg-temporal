@@ -2,12 +2,11 @@
 //! stdout, and batch text output, which joins documents under headers, refuses them. Batch
 //! JSON output, the default, carries each document base64-encoded in `content`.
 
-use std::path::PathBuf;
-use std::process::Command;
+mod cli;
 
-fn xberg_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_xberg"))
-}
+use std::path::PathBuf;
+
+use cli::xberg;
 
 fn report() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -18,7 +17,7 @@ fn report() -> (tempfile::TempDir, PathBuf) {
 
 fn extract(content_format: &str) -> Vec<u8> {
     let (_dir, input) = report();
-    let output = Command::new(xberg_bin())
+    let output = xberg()
         .args(["extract", &input.to_string_lossy(), "--content-format", content_format])
         .output()
         .expect("run xberg extract");
@@ -49,7 +48,7 @@ fn extract_writes_a_docx_package_to_stdout() {
 #[test]
 fn batch_text_output_refuses_a_binary_content_format() {
     let (_dir, input) = report();
-    let output = Command::new(xberg_bin())
+    let output = xberg()
         .args([
             "batch",
             &input.to_string_lossy(),
