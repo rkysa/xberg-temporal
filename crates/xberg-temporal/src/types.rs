@@ -118,7 +118,8 @@ pub struct SpecializedWorkflowInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct SpecializedActivityInput {
+#[doc(hidden)]
+pub struct SpecializedActivityInput {
     pub workflow_id: String,
     pub request: SpecializedWorkflowInput,
 }
@@ -139,6 +140,9 @@ pub struct BatchDocumentItem {
     /// A staging error for an input at this position. Other items still run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparation_error: Option<String>,
+    /// How the caller named this input: its URI or filename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Input to [`crate::workflows::BatchExtractionWorkflow`].
@@ -178,6 +182,9 @@ pub struct BatchItemOutcome {
     pub url_output: Option<UrlIngestionWorkflowOutput>,
     /// Error message on failure (a single item failure does not abort the whole batch).
     pub error: Option<String>,
+    /// The source of the matching [`BatchDocumentItem`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl BatchItemOutcome {

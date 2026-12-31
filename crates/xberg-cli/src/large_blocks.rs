@@ -218,6 +218,7 @@ pub(crate) fn map_large_pix_data() {
 #[allow(unsafe_code)]
 mod tests {
     use super::*;
+    use std::sync::MutexGuard;
 
     #[cfg(target_os = "macos")]
     unsafe extern "C" {
@@ -363,6 +364,12 @@ mod tests {
         }
     }
 
+    /// The kernel reuses a released address, so tests that map pixel data take turns.
+    fn exclusive_pix_table() -> MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn is_tracked(data: *mut c_void) -> bool {
         MAPPED_PIX
             .lock()
@@ -372,6 +379,7 @@ mod tests {
 
     #[test]
     fn pix_data_round_trips_below_and_above_the_threshold() {
+        let _turn = exclusive_pix_table();
         for size in [4, 4096, MAPPED_THRESHOLD - 1, MAPPED_THRESHOLD, MAPPED_THRESHOLD * 3] {
             // SAFETY: each buffer is written within its size and released exactly once.
             unsafe {
@@ -396,6 +404,7 @@ mod tests {
     /// garbage size by any deallocator that trusted a header in front of it.
     #[test]
     fn foreign_malloc_blocks_are_freed_not_unmapped() {
+        let _turn = exclusive_pix_table();
         for size in [64, MAPPED_THRESHOLD * 2] {
             // SAFETY: the block is a fresh malloc allocation released exactly once.
             unsafe {
@@ -410,6 +419,7 @@ mod tests {
 
     #[test]
     fn foreign_blocks_are_freed_while_mapped_buffers_are_live() {
+        let _turn = exclusive_pix_table();
         // SAFETY: every block is released exactly once, by the function matching its origin.
         unsafe {
             let mapped = allocate_pix_data(MAPPED_THRESHOLD);
@@ -426,6 +436,7 @@ mod tests {
 
     #[test]
     fn mapped_buffers_released_on_other_threads_leave_no_entries() {
+        let _turn = exclusive_pix_table();
         let handles: Vec<_> = (0..8)
             .map(|index| {
                 std::thread::spawn(move || {
@@ -449,10 +460,12 @@ mod tests {
                 })
             })
             .collect();
-        for handle in handles {
-            for address in handle.join().expect("worker") {
-                assert!(!is_tracked(address as *mut c_void));
-            }
+        let addresses: Vec<_> = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("worker"))
+            .collect();
+        for address in addresses {
+            assert!(!is_tracked(address as *mut c_void));
         }
     }
 }

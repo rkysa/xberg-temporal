@@ -3,32 +3,17 @@
 //! These tests verify that the CLI commands work correctly end-to-end,
 //! including input validation, file processing, and output formatting.
 
-use std::path::PathBuf;
-use std::process::Command;
 use tempfile::tempdir;
 
-/// Get the path to the xberg binary.
-fn get_binary_path() -> String {
-    env!("CARGO_BIN_EXE_xberg").to_string()
-}
+mod cli;
+mod fixtures;
 
-/// Get the test_documents directory path.
-fn get_test_documents_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.parent().unwrap().parent().unwrap().join("test_documents")
-}
-
-/// Get a test file path relative to test_documents/.
-fn get_test_file(relative_path: &str) -> String {
-    get_test_documents_dir()
-        .join(relative_path)
-        .to_string_lossy()
-        .to_string()
-}
+use cli::xberg;
+use fixtures::fixture;
 
 #[test]
 fn doctor_json_reports_sorted_ocr_capabilities_and_layout_checks() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["doctor", "--no-config-discovery", "--format", "json"])
         .output()
         .expect("failed to execute doctor command");
@@ -57,13 +42,8 @@ fn doctor_json_reports_sorted_ocr_capabilities_and_layout_checks() {
 
 #[test]
 fn test_extract_text_file() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args(["extract", test_file.as_str()])
         .output()
         .expect("Failed to execute extract command");
@@ -80,13 +60,8 @@ fn test_extract_text_file() {
 
 #[test]
 fn test_extract_with_json_output() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args(["extract", test_file.as_str(), "--format", "json"])
         .output()
         .expect("Failed to execute extract command");
@@ -120,13 +95,8 @@ fn test_extract_with_json_output() {
 
 #[test]
 fn test_extract_with_chunking() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args([
             "extract",
             test_file.as_str(),
@@ -160,7 +130,7 @@ fn test_extract_with_chunking() {
 
 #[test]
 fn test_extract_file_not_found() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "/nonexistent/file.txt"])
         .output()
         .expect("Failed to execute extract command");
@@ -180,7 +150,7 @@ fn test_extract_directory_not_file() {
     let tmp_dir = tempdir().expect("Failed to create temp dir");
     let dir_path = tmp_dir.path().to_string_lossy().to_string();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", dir_path.as_str()])
         .output()
         .expect("Failed to execute extract command");
@@ -197,13 +167,8 @@ fn test_extract_directory_not_file() {
 
 #[test]
 fn test_extract_invalid_chunk_size_zero() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args(["extract", test_file.as_str(), "--chunk-size", "0"])
         .output()
         .expect("Failed to execute extract command");
@@ -220,13 +185,8 @@ fn test_extract_invalid_chunk_size_zero() {
 
 #[test]
 fn test_extract_invalid_chunk_size_too_large() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args(["extract", test_file.as_str(), "--chunk-size", "2000000"])
         .output()
         .expect("Failed to execute extract command");
@@ -243,13 +203,8 @@ fn test_extract_invalid_chunk_size_too_large() {
 
 #[test]
 fn test_extract_invalid_overlap_equals_chunk_size() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args([
             "extract",
             test_file.as_str(),
@@ -276,13 +231,8 @@ fn test_extract_invalid_overlap_equals_chunk_size() {
 
 #[test]
 fn test_detect_mime_type() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args(["detect", test_file.as_str()])
         .output()
         .expect("Failed to execute detect command");
@@ -304,13 +254,8 @@ fn test_detect_mime_type() {
 
 #[test]
 fn test_detect_with_json_output() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .args(["detect", test_file.as_str(), "--format", "json"])
         .output()
         .expect("Failed to execute detect command");
@@ -333,7 +278,7 @@ fn test_detect_with_json_output() {
 
 #[test]
 fn test_detect_file_not_found() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["detect", "/nonexistent/file.txt"])
         .output()
         .expect("Failed to execute detect command");
@@ -350,15 +295,10 @@ fn test_detect_file_not_found() {
 
 #[test]
 fn test_batch_multiple_files() {
-    let file1 = get_test_file("text/simple.txt");
-    let file2 = get_test_file("text/simple.txt");
+    let file1 = fixture("simple.txt");
+    let file2 = fixture("simple.txt");
 
-    if !PathBuf::from(&file1).exists() {
-        tracing::debug!("Skipping test: {} not found", file1);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["batch", file1.as_str(), file2.as_str(), "--format", "json"])
         .output()
         .expect("Failed to execute batch command");
@@ -390,14 +330,9 @@ fn test_batch_multiple_files() {
 
 #[test]
 fn test_batch_with_missing_file() {
-    let valid_file = get_test_file("text/simple.txt");
+    let valid_file = fixture("simple.txt");
 
-    if !PathBuf::from(&valid_file).exists() {
-        tracing::debug!("Skipping test: {} not found", valid_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["batch", valid_file.as_str(), "/nonexistent/file.txt"])
         .output()
         .expect("Failed to execute batch command");
@@ -422,7 +357,7 @@ fn batch_json_should_preserve_successes_and_report_every_extraction_error() {
     std::fs::write(&invalid_one, b"%PDF-1.7\ninvalid one").expect("failed to write first invalid input");
     std::fs::write(&invalid_two, b"%PDF-1.7\ninvalid two").expect("failed to write second invalid input");
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .arg("batch")
         .arg(&valid)
         .arg(&invalid_one)
@@ -503,7 +438,7 @@ fn batch_text_should_preserve_successes_and_report_every_extraction_error() {
     std::fs::write(&invalid_one, b"%PDF-1.7\ninvalid one").expect("failed to write first invalid input");
     std::fs::write(&invalid_two, b"%PDF-1.7\ninvalid two").expect("failed to write second invalid input");
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .arg("batch")
         .arg(&valid)
         .arg(&invalid_one)
@@ -551,7 +486,7 @@ fn batch_toon_should_preserve_successes_and_report_every_extraction_error() {
     std::fs::write(&valid, "successful batch input").expect("failed to write valid input");
     std::fs::write(&invalid, b"%PDF-1.7\ninvalid").expect("failed to write invalid input");
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .arg("batch")
         .arg(&valid)
         .arg(&invalid)
@@ -586,7 +521,7 @@ fn batch_toon_should_preserve_successes_and_report_every_extraction_error() {
 
 #[test]
 fn test_extract_help() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--help"])
         .output()
         .expect("Failed to execute extract --help");
@@ -601,7 +536,7 @@ fn test_extract_help() {
 
 #[test]
 fn test_detect_help() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["detect", "--help"])
         .output()
         .expect("Failed to execute detect --help");
@@ -614,7 +549,7 @@ fn test_detect_help() {
 
 #[test]
 fn test_batch_help() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["batch", "--help"])
         .output()
         .expect("Failed to execute batch --help");
@@ -627,7 +562,7 @@ fn test_batch_help() {
 
 #[test]
 fn test_extract_help_shows_all_extraction_override_flags() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--help"])
         .output()
         .expect("Failed to execute extract --help");
@@ -651,8 +586,11 @@ fn test_extract_help_shows_all_extraction_override_flags() {
         "--include-structure",
         "--quality",
         "--detect-language",
+        #[cfg(feature = "layout-detection")]
         "--layout",
+        #[cfg(feature = "layout-detection")]
         "--layout-confidence",
+        #[cfg(feature = "layout-detection")]
         "--layout-table-model",
         "--acceleration",
         "--max-concurrent",
@@ -678,12 +616,12 @@ fn test_extract_help_shows_all_extraction_override_flags() {
 
 #[test]
 fn test_batch_has_same_extraction_flags_as_extract() {
-    let extract_output = Command::new(get_binary_path())
+    let extract_output = xberg()
         .args(["extract", "--help"])
         .output()
         .expect("Failed to execute extract --help");
 
-    let batch_output = Command::new(get_binary_path())
+    let batch_output = xberg()
         .args(["batch", "--help"])
         .output()
         .expect("Failed to execute batch --help");
@@ -706,8 +644,11 @@ fn test_batch_has_same_extraction_flags_as_extract() {
         "--content-format",
         "--quality",
         "--detect-language",
+        #[cfg(feature = "layout-detection")]
         "--layout",
+        #[cfg(feature = "layout-detection")]
         "--layout-confidence",
+        #[cfg(feature = "layout-detection")]
         "--layout-table-model",
         "--acceleration",
         "--max-concurrent",
@@ -752,7 +693,7 @@ fn create_temp_file() -> (tempfile::TempDir, String) {
 fn test_extract_chunk_size_zero_error() {
     let (_dir, file_path) = create_temp_file();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--chunk-size", "0", &file_path])
         .output()
         .expect("Failed to execute extract command");
@@ -771,7 +712,7 @@ fn test_extract_chunk_size_zero_error() {
 fn test_extract_chunk_overlap_exceeds_size_error() {
     let (_dir, file_path) = create_temp_file();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--chunk-size", "10", "--chunk-overlap", "20", &file_path])
         .output()
         .expect("Failed to execute extract command");
@@ -790,7 +731,7 @@ fn test_extract_chunk_overlap_exceeds_size_error() {
 fn test_extract_layout_confidence_out_of_range_error() {
     let (_dir, file_path) = create_temp_file();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--layout-confidence", "2.0", &file_path])
         .output()
         .expect("Failed to execute extract command");
@@ -812,7 +753,7 @@ fn test_extract_layout_confidence_out_of_range_error() {
 fn test_extract_layout_false_with_confidence_error() {
     let (_dir, file_path) = create_temp_file();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--layout", "false", "--layout-confidence", "0.5", &file_path])
         .output()
         .expect("Failed to execute extract command");
@@ -827,7 +768,7 @@ fn test_extract_layout_false_with_confidence_error() {
 fn test_extract_target_dpi_zero_error() {
     let (_dir, file_path) = create_temp_file();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--target-dpi", "0", &file_path])
         .output()
         .expect("Failed to execute extract command");
@@ -844,7 +785,7 @@ fn test_extract_target_dpi_zero_error() {
 
 #[test]
 fn test_completions_bash_produces_output() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["completions", "bash"])
         .output()
         .expect("Failed to execute completions command");
@@ -866,7 +807,7 @@ fn test_completions_bash_produces_output() {
 
 #[test]
 fn test_completions_zsh_produces_output() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["completions", "zsh"])
         .output()
         .expect("Failed to execute completions command");
@@ -883,7 +824,7 @@ fn test_completions_zsh_produces_output() {
 
 #[test]
 fn test_completions_fish_produces_output() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["completions", "fish"])
         .output()
         .expect("Failed to execute completions command");
@@ -900,7 +841,7 @@ fn test_completions_fish_produces_output() {
 
 #[test]
 fn test_embed_help_shows_correct_flags() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["embed", "--help"])
         .output()
         .expect("Failed to execute embed --help");
@@ -937,7 +878,7 @@ fn test_embed_help_shows_correct_flags() {
 
 #[test]
 fn test_chunk_help_shows_correct_flags() {
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["chunk", "--help"])
         .output()
         .expect("Failed to execute chunk --help");

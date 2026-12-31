@@ -394,6 +394,7 @@ fn fail_batch_errors(errors: &[ExtractionErrorItem]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loopback_executor::install_loopback_executor;
     use tempfile::tempdir;
 
     #[derive(Default)]
@@ -451,6 +452,7 @@ mod tests {
 
     #[test]
     fn json_batch_extracts_in_input_order_with_one_timing_per_input() {
+        install_loopback_executor();
         let dir = tempdir().unwrap();
         let first = dir.path().join("first.txt");
         let second = dir.path().join("second.txt");
@@ -541,6 +543,7 @@ mod tests {
 
     #[test]
     fn json_batch_preserves_partial_batch_errors() {
+        install_loopback_executor();
         let inputs = vec![ExtractInputWithOptions::new(xberg::ExtractInput::from_uri(
             "/definitely/missing/xberg-batch-input.txt",
         ))];
@@ -621,6 +624,7 @@ mod tests {
 
     #[test]
     fn should_dispatch_mixed_layout_overrides_in_cli_batch() {
+        install_loopback_executor();
         xberg::plugins::register_document_extractor(std::sync::Arc::new(LayoutProbe)).unwrap();
         let _registration = LayoutProbeRegistration;
         let dir = tempdir().unwrap();
@@ -652,6 +656,7 @@ mod tests {
 
     #[test]
     fn json_batch_applies_per_file_chunking_override() {
+        install_loopback_executor();
         let dir = tempdir().unwrap();
         let first = dir.path().join("first.txt");
         let second = dir.path().join("second.txt");

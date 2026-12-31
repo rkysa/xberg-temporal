@@ -5,28 +5,13 @@
 //! matching, explicit --config flag support, and proper error handling.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
 use tempfile::tempdir;
 
-/// Get the path to the xberg binary.
-fn get_binary_path() -> String {
-    env!("CARGO_BIN_EXE_xberg").to_string()
-}
+mod cli;
+mod fixtures;
 
-/// Get the test_documents directory path.
-fn get_test_documents_dir() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir.parent().unwrap().parent().unwrap().join("test_documents")
-}
-
-/// Get a test file path relative to test_documents/.
-fn get_test_file(relative_path: &str) -> String {
-    get_test_documents_dir()
-        .join(relative_path)
-        .to_string_lossy()
-        .to_string()
-}
+use cli::xberg;
+use fixtures::fixture;
 
 #[test]
 fn test_discover_xberg_toml_in_current_directory() {
@@ -42,13 +27,8 @@ enable_quality_processing = false
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", test_file.as_str()])
         .output()
@@ -75,13 +55,8 @@ enable_quality_processing: false
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", test_file.as_str()])
         .output()
@@ -108,13 +83,8 @@ enable_quality_processing: false
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", test_file.as_str()])
         .output()
@@ -141,13 +111,8 @@ fn test_discover_xberg_json_in_current_directory() {
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", test_file.as_str()])
         .output()
@@ -173,15 +138,10 @@ use_cache = false
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
@@ -207,15 +167,10 @@ use_cache: false
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
@@ -241,15 +196,10 @@ use_cache: false
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
@@ -275,15 +225,10 @@ fn test_case_insensitive_json_extension() {
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
@@ -310,15 +255,10 @@ enable_quality_processing = false
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
         .expect("Failed to execute xberg");
@@ -344,15 +284,10 @@ enable_quality_processing: false
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
         .expect("Failed to execute xberg");
@@ -378,15 +313,10 @@ fn test_explicit_config_path_json() {
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
         .expect("Failed to execute xberg");
@@ -405,15 +335,10 @@ fn test_invalid_config_extension() {
 
     fs::write(&config_path, "invalid content").unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
         .expect("Failed to execute xberg");
@@ -434,15 +359,10 @@ fn test_malformed_toml_config() {
 
     fs::write(&config_path, "use_cache = [[[[[").unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
         .expect("Failed to execute xberg");
@@ -457,15 +377,10 @@ fn test_malformed_yaml_config() {
 
     fs::write(&config_path, "use_cache: [[[[[").unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
         .expect("Failed to execute xberg");
@@ -480,15 +395,10 @@ fn test_malformed_json_config() {
 
     fs::write(&config_path, r#"{"use_cache": [[[[[}"#).unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
         .expect("Failed to execute xberg");
@@ -501,15 +411,10 @@ fn test_nonexistent_config_file() {
     let dir = tempdir().unwrap();
     let config_path = dir.path().join("nonexistent.toml");
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
         .expect("Failed to execute xberg");
@@ -521,13 +426,8 @@ fn test_nonexistent_config_file() {
 fn test_default_config_when_no_file_found() {
     let dir = tempdir().unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", test_file.as_str()])
         .output()
@@ -545,8 +445,8 @@ fn test_no_config_discovery_skips_invalid_project_config() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("xberg.toml"), "use_cache = \"not_a_bool\"\n").unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", "--no-config-discovery", test_file.as_str()])
         .output()
@@ -564,8 +464,8 @@ fn test_normal_config_discovery_still_loads_project_config() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("xberg.toml"), "use_cache = \"not_a_bool\"\n").unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .current_dir(dir.path())
         .args(["extract", test_file.as_str()])
         .output()
@@ -587,8 +487,8 @@ fn test_no_config_discovery_still_applies_config_json() {
     let dir = tempdir().unwrap();
     fs::write(dir.path().join("xberg.toml"), "use_cache = \"not_a_bool\"\n").unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .current_dir(dir.path())
         .args([
             "extract",
@@ -624,15 +524,10 @@ use_cache = "not_a_bool"
     )
     .unwrap();
 
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        tracing::debug!("Skipping test: {} not found", test_file);
-        return;
-    }
-
+    let test_file = fixture("simple.txt");
     let config_arg = config_path.to_string_lossy().into_owned();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--config", config_arg.as_str(), test_file.as_str()])
         .output()
         .expect("Failed to execute xberg");

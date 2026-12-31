@@ -311,6 +311,7 @@ mod ocr_diagnostic_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loopback_executor::install_loopback_executor;
 
     #[test]
     fn uri_to_local_path_strips_file_scheme() {
@@ -332,6 +333,7 @@ mod tests {
     /// the underlying filesystem error and describes the attempted operation.
     #[test]
     fn uri_extraction_failure_does_not_assert_a_false_readability_diagnosis() {
+        install_loopback_executor();
         let config = ExtractionConfig::default();
         let directory = tempfile::tempdir().unwrap();
         let missing_path = directory.path().join("missing.txt");

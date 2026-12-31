@@ -55,6 +55,9 @@ Xberg's plugin registries (`xberg::plugins::register_*`) work seamlessly inside 
 - `EmbeddingBackend` (`register_embedding_backend`), `RerankerBackend`, `TokenizerBackend`, `Renderer`
 
 ### Example: Custom Worker Binary with a Custom OCR Backend
+
+It needs `anyhow`, `async-trait`, `tokio`, and `reqwest` with the `query` feature, which `reqwest` 0.13 leaves off by default.
+
 ```rust
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -63,7 +66,7 @@ use xberg::core::config::OcrConfig;
 use xberg::plugins::{OcrBackend, OcrBackendType, Plugin, register_ocr_backend};
 use xberg::types::ExtractedDocument;
 use xberg::{Result, XbergError};
-use xberg_temporal::{RuntimeConfig, run_worker};
+use xberg_temporal::{RuntimeConfig, WorkerRunOptions, run_worker};
 
 struct CustomHttpOcr {
     endpoint: String,
@@ -112,7 +115,8 @@ async fn main() -> anyhow::Result<()> {
     }))?;
 
     let runtime = RuntimeConfig::from_env()?;
-    run_worker(runtime, vec!["xberg-ocr".to_string()]).await?;
+    let options = WorkerRunOptions { queue_selector: "ocr".to_string() };
+    run_worker(&runtime, options).await?;
     Ok(())
 }
 ```

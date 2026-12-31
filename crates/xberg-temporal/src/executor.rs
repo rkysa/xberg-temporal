@@ -11,7 +11,8 @@ use std::time::Instant;
 use async_trait::async_trait;
 use bytes::Bytes;
 use xberg::core::config::{
-    ExtractInput, ExtractInputKind, ExtractInputWithOptions, ExtractionConfig, ExtractionResult,
+    ExtractInput, ExtractInputKind, ExtractInputWithOptions, ExtractionConfig, ExtractionErrorItem, ExtractionResult,
+    ExtractionSummary,
 };
 use xberg::engine::seams::{AsyncExtractionOptions, ExternalCancelOutcome, ExternalJobStatus, PipelineExecutor};
 use xberg::{Result, XbergError};
@@ -193,6 +194,7 @@ impl XbergTemporalClient {
         let mut items = Vec::with_capacity(inputs.len());
         for item in inputs {
             let effective = apply_input_overrides(config, &item.input, item.use_layout_for_markdown);
+            let source = input_source(&item.input);
             let resolved = if let Some(url) = is_http_uri(&item.input) {
                 Ok((url.to_owned(), item.input.filename, item.input.mime_type))
             } else {
@@ -209,9 +211,35 @@ impl XbergTemporalClient {
                 config_override: Some(effective),
                 layout_pages: None,
                 preparation_error,
+                source: Some(source),
             });
         }
         items
+    }
+}
+
+fn input_source(input: &ExtractInput) -> String {
+    match input.kind {
+        ExtractInputKind::Bytes => input.filename.clone().unwrap_or_else(|| "<bytes>".to_owned()),
+        ExtractInputKind::Uri => input.uri.clone().unwrap_or_else(|| "<uri>".to_owned()),
+    }
+}
+
+fn unreadable_input(source: String, error: &XbergError) -> ExtractionResult {
+    ExtractionResult {
+        errors: vec![ExtractionErrorItem {
+            index: 0,
+            code: error.extraction_error_code(),
+            error_type: error.extraction_error_type().to_owned(),
+            source,
+            message: error.to_string(),
+        }],
+        summary: ExtractionSummary {
+            inputs: 1,
+            errors: 1,
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }
 
@@ -316,7 +344,11 @@ impl PipelineExecutor for XbergTemporalClient {
             let effective = apply_input_overrides(config, &single.input, single.use_layout_for_markdown);
             let mut input = single.input;
             input.config = None;
-            let mut result = self.extract_single(input, &effective).await?;
+            let source = input_source(&input);
+            let mut result = match self.extract_single(input, &effective).await {
+                Err(error @ XbergError::Io(_)) => return Ok(unreadable_input(source, &error)),
+                outcome => outcome?,
+            };
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             stamp_batch_item_metadata(&mut result.results, 0, elapsed_ms);
             return Ok(result);

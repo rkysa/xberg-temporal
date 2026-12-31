@@ -1,8 +1,6 @@
-use std::process::Command;
+mod cli;
 
-fn xberg_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_xberg")
-}
+use cli::xberg;
 
 fn html_input(dir: &tempfile::TempDir, name: &str, heading: &str) -> std::path::PathBuf {
     let path = dir.path().join(name);
@@ -16,7 +14,7 @@ fn extract_output_writes_converted_content_without_printing_it() {
     let input = html_input(&dir, "source.html", "Converted heading");
     let destination = dir.path().join("converted.md");
 
-    let output = Command::new(xberg_bin())
+    let output = xberg()
         .args([
             "extract",
             &input.to_string_lossy(),
@@ -47,7 +45,7 @@ fn extract_output_refuses_to_overwrite_an_existing_file() {
     let destination = dir.path().join("converted.md");
     std::fs::write(&destination, "keep me").expect("seed destination");
 
-    let output = Command::new(xberg_bin())
+    let output = xberg()
         .args([
             "extract",
             &input.to_string_lossy(),
@@ -74,7 +72,7 @@ fn extract_output_preserves_the_json_envelope_on_stdout() {
     let input = html_input(&dir, "source.html", "Converted heading");
     let destination = dir.path().join("converted.md");
 
-    let output = Command::new(xberg_bin())
+    let output = xberg()
         .args([
             "extract",
             &input.to_string_lossy(),
@@ -112,7 +110,7 @@ fn batch_output_writes_one_converted_file_per_input() {
     let destination = dir.path().join("converted");
     std::fs::create_dir(&destination).expect("create output directory");
 
-    let output = Command::new(xberg_bin())
+    let output = xberg()
         .args([
             "batch",
             &first.to_string_lossy(),
@@ -157,7 +155,7 @@ fn batch_output_refuses_colliding_input_names_without_writing_files() {
     std::fs::write(&first, "<p>First</p>").unwrap();
     std::fs::write(&second, "<p>Second</p>").unwrap();
 
-    let output = Command::new(xberg_bin())
+    let output = xberg()
         .args([
             "batch",
             &first.to_string_lossy(),

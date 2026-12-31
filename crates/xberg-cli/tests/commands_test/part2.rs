@@ -1,11 +1,7 @@
 #[test]
 fn test_no_color_env_disables_ansi_in_output() {
-    let test_file = get_test_file("text/simple.txt");
-    if !PathBuf::from(&test_file).exists() {
-        return;
-    }
-
-    let output = Command::new(get_binary_path())
+    let test_file = fixture("simple.txt");
+    let output = xberg()
         .env("NO_COLOR", "1")
         .args(["detect", &test_file])
         .output()
@@ -29,7 +25,7 @@ fn test_no_color_env_disables_ansi_in_output() {
 fn test_extract_chunk_size_too_large_error() {
     let (_dir, file_path) = create_temp_file();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--chunk-size", "2000000", &file_path])
         .output()
         .expect("Failed to execute extract command");
@@ -45,18 +41,11 @@ fn test_extract_chunk_size_too_large_error() {
 }
 
 #[test]
-#[ignore = "requires test_documents/docx/word_image_anchors.docx fixture"]
 fn test_extract_images_written_to_output_dir() {
-    let test_file = get_test_file("docx/word_image_anchors.docx");
-    assert!(
-        PathBuf::from(&test_file).exists(),
-        "Test fixture not found: {}",
-        test_file
-    );
-
+    let test_file = fixture("picture.docx");
     let output_dir = tempdir().expect("Failed to create temp dir");
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args([
             "extract",
             &test_file,
@@ -111,18 +100,11 @@ fn test_extract_images_written_to_output_dir() {
 }
 
 #[test]
-#[ignore = "requires test_documents/docx/word_image_anchors.docx fixture"]
 fn test_extract_images_default_to_cwd_when_no_output_dir() {
-    let test_file = get_test_file("docx/word_image_anchors.docx");
-    assert!(
-        PathBuf::from(&test_file).exists(),
-        "Test fixture not found: {}",
-        test_file
-    );
-
+    let test_file = fixture("picture.docx");
     let work_dir = tempdir().expect("Failed to create temp dir");
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args([
             "extract",
             &test_file,
@@ -160,7 +142,7 @@ fn test_extract_images_default_to_cwd_when_no_output_dir() {
 fn test_extract_target_dpi_too_high_error() {
     let (_dir, file_path) = create_temp_file();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args(["extract", "--target-dpi", "5000", &file_path])
         .output()
         .expect("Failed to execute extract command");
@@ -179,7 +161,7 @@ fn test_extract_target_dpi_too_high_error() {
 fn test_extract_output_dir_nonexistent_error() {
     let (_dir, file_path) = create_temp_file();
 
-    let output = Command::new(get_binary_path())
+    let output = xberg()
         .args([
             "extract",
             &file_path,

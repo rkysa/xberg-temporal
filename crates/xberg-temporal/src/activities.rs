@@ -428,7 +428,7 @@ pub(crate) async fn assemble_batch_results(
                 index: item.index,
                 code: 1017,
                 error_type: "workflow_error".to_string(),
-                source: item.workflow_id,
+                source: item.source.unwrap_or(item.workflow_id),
                 message: item
                     .error
                     .unwrap_or_else(|| "child extraction workflow failed".to_string()),
@@ -514,7 +514,7 @@ impl XbergActivities {
         snapshot.save_to_store(&self.store, &key).await
     }
 
-    async fn extract_specialized_inner(&self, input: SpecializedActivityInput) -> TemporalResult<String> {
+    pub async fn extract_specialized_inner(&self, input: SpecializedActivityInput) -> TemporalResult<String> {
         let request = input.request.document;
         let key = self.store.resolve_key(&request.input_s3_uri)?;
         let bytes = self.store.get_bytes(&key).await?;
@@ -1285,12 +1285,14 @@ mod tests {
                     output: None,
                     url_output: None,
                     error: Some("document failed".to_owned()),
+                    source: Some("report.pdf".to_owned()),
                 },
                 BatchItemOutcome {
                     index: 1,
                     workflow_id: "second".to_owned(),
                     output: None,
                     error: None,
+                    source: None,
                     url_output: Some(UrlIngestionWorkflowOutput {
                         workflow_id: "second".to_owned(),
                         result_s3_uri: object.to_s3_uri(),
@@ -1305,6 +1307,7 @@ mod tests {
         assert_eq!(batch.summary.inputs, 2);
         assert_eq!(batch.summary.remote_urls, 1);
         assert_eq!(batch.errors[0].index, 0);
+        assert_eq!(batch.errors[0].source, "report.pdf");
         assert_eq!(batch.results[0].metadata.additional["source_index"], 1);
     }
 

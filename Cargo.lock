@@ -11745,6 +11745,7 @@ dependencies = [
  "xberg",
  "xberg-child-test",
  "xberg-temporal",
+ "xberg-temporal-loopback",
 ]
 
 [[package]]
@@ -11905,6 +11906,25 @@ dependencies = [
  "xberg",
  "xberg-child-test",
  "zstd",
+]
+
+[[package]]
+name = "xberg-temporal-loopback"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "flate2",
+ "futures",
+ "http-body",
+ "http-body-util",
+ "prost",
+ "serde",
+ "serde_json",
+ "temporalio-common",
+ "tokio",
+ "uuid",
+ "xberg-temporal",
 ]
 
 [[package]]

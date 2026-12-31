@@ -9,55 +9,17 @@
 
 #![allow(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)] // ~keep: test/bench binaries print by design; org logging policy exempts tests
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod cli;
+mod fixtures;
 
-/// Returns path to the compiled `xberg` binary for this test target.
-fn xberg_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_xberg"))
-}
-
-/// Returns path to the small reference PDF used in these tests.
-fn pdf_fixture() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .expect("crates/xberg-cli parent")
-        .parent()
-        .expect("crates parent")
-        .join("test_documents")
-        .join("pdf")
-        .join("pdfa_001.pdf")
-}
-
-/// Returns path to the small plain-text fixture used for batch tests.
-fn txt_fixture() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .expect("crates/xberg-cli parent")
-        .parent()
-        .expect("crates parent")
-        .join("test_documents")
-        .join("text")
-        .join("fake_text.txt")
-}
-
-/// Skip-guard: returns `true` when the fixture exists so the test can run.
-fn fixture_exists(path: &Path) -> bool {
-    path.exists() && path.is_file()
-}
+use cli::xberg;
+use fixtures::fixture;
 
 #[test]
 fn test_extract_json_has_result_and_timing() {
-    let pdf = pdf_fixture();
-    if !fixture_exists(&pdf) {
-        eprintln!("SKIP: PDF fixture not found at {}", pdf.display());
-        return;
-    }
-
-    let output = Command::new(xberg_bin())
-        .args(["extract", &pdf.to_string_lossy(), "--format", "json"])
+    let pdf = fixture("text_layer.pdf");
+    let output = xberg()
+        .args(["extract", &pdf, "--format", "json"])
         .output()
         .expect("failed to run xberg extract");
 
@@ -89,14 +51,9 @@ fn test_extract_json_has_result_and_timing() {
 
 #[test]
 fn test_extract_json_includes_plausible_peak_memory_bytes() {
-    let pdf = pdf_fixture();
-    if !fixture_exists(&pdf) {
-        eprintln!("SKIP: PDF fixture not found at {}", pdf.display());
-        return;
-    }
-
-    let output = Command::new(xberg_bin())
-        .args(["extract", &pdf.to_string_lossy(), "--format", "json"])
+    let pdf = fixture("text_layer.pdf");
+    let output = xberg()
+        .args(["extract", &pdf, "--format", "json"])
         .output()
         .expect("failed to run xberg extract");
 
@@ -124,21 +81,10 @@ fn test_extract_json_includes_plausible_peak_memory_bytes() {
 
 #[test]
 fn test_batch_json_has_results_and_timing() {
-    let pdf = pdf_fixture();
-    let txt = txt_fixture();
-    if !fixture_exists(&pdf) || !fixture_exists(&txt) {
-        eprintln!("SKIP: one or more batch fixtures not found");
-        return;
-    }
-
-    let output = Command::new(xberg_bin())
-        .args([
-            "batch",
-            &pdf.to_string_lossy(),
-            &txt.to_string_lossy(),
-            "--format",
-            "json",
-        ])
+    let pdf = fixture("text_layer.pdf");
+    let txt = fixture("simple.txt");
+    let output = xberg()
+        .args(["batch", &pdf, &txt, "--format", "json"])
         .output()
         .expect("failed to run xberg batch");
 
@@ -183,14 +129,9 @@ fn test_batch_json_has_results_and_timing() {
 
 #[test]
 fn test_pdf_backend_invalid_value_exits_nonzero() {
-    let pdf = pdf_fixture();
-    if !fixture_exists(&pdf) {
-        eprintln!("SKIP: PDF fixture not found at {}", pdf.display());
-        return;
-    }
-
-    let output = Command::new(xberg_bin())
-        .args(["extract", &pdf.to_string_lossy(), "--pdf-backend", "xyz"])
+    let pdf = fixture("text_layer.pdf");
+    let output = xberg()
+        .args(["extract", &pdf, "--pdf-backend", "xyz"])
         .output()
         .expect("failed to run xberg extract");
 
@@ -208,14 +149,9 @@ fn test_pdf_backend_invalid_value_exits_nonzero() {
 
 #[test]
 fn test_extract_json_omits_stage_timings_by_default() {
-    let pdf = pdf_fixture();
-    if !fixture_exists(&pdf) {
-        eprintln!("SKIP: PDF fixture not found at {}", pdf.display());
-        return;
-    }
-
-    let output = Command::new(xberg_bin())
-        .args(["extract", &pdf.to_string_lossy(), "--format", "json"])
+    let pdf = fixture("text_layer.pdf");
+    let output = xberg()
+        .args(["extract", &pdf, "--format", "json"])
         .env_remove("XBERG_EMIT_STAGE_TIMING")
         .output()
         .expect("failed to run xberg extract");
@@ -235,14 +171,9 @@ fn test_extract_json_omits_stage_timings_by_default() {
 
 #[test]
 fn test_extract_json_includes_stage_timings_when_requested() {
-    let pdf = pdf_fixture();
-    if !fixture_exists(&pdf) {
-        eprintln!("SKIP: PDF fixture not found at {}", pdf.display());
-        return;
-    }
-
-    let output = Command::new(xberg_bin())
-        .args(["extract", &pdf.to_string_lossy(), "--format", "json"])
+    let pdf = fixture("text_layer.pdf");
+    let output = xberg()
+        .args(["extract", &pdf, "--format", "json"])
         .env("XBERG_EMIT_STAGE_TIMING", "1")
         .output()
         .expect("failed to run xberg extract");
@@ -284,21 +215,9 @@ fn test_extract_json_includes_stage_timings_when_requested() {
 
 #[test]
 fn test_pdf_backend_valid_value_succeeds() {
-    let pdf = pdf_fixture();
-    if !fixture_exists(&pdf) {
-        eprintln!("SKIP: PDF fixture not found at {}", pdf.display());
-        return;
-    }
-
-    let output = Command::new(xberg_bin())
-        .args([
-            "extract",
-            &pdf.to_string_lossy(),
-            "--pdf-backend",
-            "native",
-            "--format",
-            "json",
-        ])
+    let pdf = fixture("text_layer.pdf");
+    let output = xberg()
+        .args(["extract", &pdf, "--pdf-backend", "native", "--format", "json"])
         .output()
         .expect("failed to run xberg extract");
 
