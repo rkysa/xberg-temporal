@@ -7,7 +7,11 @@ Welcome! This fork is a **Rust-only, Temporal + S3/MinIO** distribution of Xberg
 - [Git](https://git-scm.com/)
 - [rustup](https://rustup.rs/) with stable Rust (1.99+, Rust 2024 edition — see [rust-toolchain.toml](rust-toolchain.toml))
 - Native build tools for full-feature builds (`--features all`): `cmake`, `g++`, `clang`, `pkg-config`
-- For live integration testing: a running **Temporal Server** and **S3/MinIO** bucket configured in `.env` (copy from [.env.example](.env.example); `.env` is gitignored and must never be committed)
+- For live integration testing: a running **Temporal Server** and **S3/MinIO** bucket, configured in one of:
+  - [Dopbase](https://github.com/dophq/dopbase): run `dopbase connect <server URL>`, `dopbase login` and `dopbase init <project>/<environment>` once, then prefix commands with `dopbase run --`. Stored values replace exported ones unless you pass `--preserve-env <KEY>`, and a leftover `.env` still fills in missing keys.
+  - `.env`: copy it from [.env.example](.env.example) and run commands without the prefix.
+
+  `dopbase.json` and `.env` are gitignored and must never be committed.
 
 ## Workspace Structure
 
@@ -28,8 +32,8 @@ cargo test -p xberg-temporal --lib
 # Full-feature build (requires cmake, g++, clang, pkg-config)
 cargo build -p xberg-cli --features all
 
-# Live end-to-end Temporal + MinIO test suite (uses .env)
-cargo test -p xberg-temporal --test live_temporal_e2e -- --ignored --nocapture
+# Live end-to-end Temporal + MinIO test suite (without Dopbase, set up .env and drop `dopbase run --`)
+dopbase run -- cargo test -p xberg-temporal --test live_temporal_e2e -- --ignored --nocapture
 
 # Formatting & lints
 cargo fmt --all -- --check

@@ -50,8 +50,26 @@ flowchart TD
 - **Temporal Server** (local dev server, self-hosted cluster, or Temporal Cloud)
 - **S3 or MinIO** bucket (created ahead of time)
 
-### 2. Configure Environment (`.env`)
-Copy [.env.example](.env.example) to `.env` (gitignored) and set your Temporal and S3/MinIO coordinates:
+### 2. Configure Environment
+[.env.example](.env.example) lists the settings. Keep them in Dopbase or in a local `.env`.
+
+**Dopbase:** store the settings in a [Dopbase](https://github.com/dophq/dopbase) environment, then link your checkout to it once:
+
+```bash
+dopbase connect <server URL>
+dopbase login
+dopbase init <project>/<environment>   # writes dopbase.json (gitignored)
+```
+
+Prefix every command that needs the settings, including the ones below, with `dopbase run --`:
+
+```bash
+dopbase run -- ./target/release/xberg worker --queues all
+```
+
+Stored values replace exported ones unless you pass `--preserve-env <KEY>`. A leftover `.env` still fills in Temporal, S3/MinIO and OCR provider settings missing from Dopbase, so delete it once everything is stored.
+
+**`.env`:** without Dopbase, copy [.env.example](.env.example) to `.env` (gitignored), set your Temporal and S3/MinIO coordinates, and run the commands without the prefix:
 
 ```env
 TEMPORAL_ADDRESS=http://127.0.0.1:7233
@@ -219,7 +237,7 @@ output_format = "markdown"
 ### Example: DeepSeek-OCR (Hosted DeepSeek OCR API, Local Candle, or Remote vLLM/Ollama)
 ```toml
 # Option A: Official DeepSeek hosted OCR API (POST https://api.deepseek.com/v1/tools/ocr)
-# Set DEEPSEEK_API_KEY in `.env` (or pass api_key in backend_options).
+# Set DEEPSEEK_API_KEY in Dopbase or `.env` (or pass api_key in backend_options).
 [ocr]
 backend = "deepseek-api"
 language = ["eng"]

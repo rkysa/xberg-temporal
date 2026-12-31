@@ -107,9 +107,34 @@ Both images support:
 
 Both architectures use the same pure-Rust PDF library — no architecture-specific binaries needed.
 
+## Settings from Dopbase
+
+The commands under [Usage Modes](#usage-modes) read `.env`. With [Dopbase](https://github.com/dophq/dopbase) ([setup](../README.md#2-configure-environment)), no `.env` is needed.
+
+**`docker run`:** `dopbase run` sets the variables for the `docker` client, not for the container. Pass their names, and Docker takes the values from its own environment. In Bash or Zsh, from the repository root:
+
+```bash
+xberg_env() { sed -nE 's/^#? ?([A-Z][A-Z0-9_]*)=.*/\1/p' .env.example; }
+
+dopbase run -- docker run --env-file <(xberg_env) xberg:full worker --queues all
+dopbase run -- docker run --env-file <(xberg_env) -p 8000:8000 -e XBERG_API_TOKEN xberg:full
+```
+
+In the other commands, likewise replace `--env-file .env` with `--env-file <(xberg_env)` and `-e XBERG_API_TOKEN="$XBERG_API_TOKEN"` with `-e XBERG_API_TOKEN`. Only variable names pass through the file, so no secret is written to disk. Unset names are skipped. Add `-e <KEY>` for a setting that `.env.example` does not list.
+
+**Compose** (2.24.0 or later): replace `--env-file .env` with the prefix:
+
+```bash
+dopbase run -- docker compose -f docker/docker-compose.temporal.yml up -d
+```
+
+Without `.env`, the containers receive only the variables listed in the compose file: `RUST_LOG`, `TEMPORAL_*`, the four `XBERG_TEMPORAL_{CPU,OCR,LLM,EMBED}_QUEUE` names, `S3_*`, and the DeepSeek, AWS and Google Cloud settings from `.env.example`, plus `XBERG_API_TOKEN` and `XBERG_ALLOW_UNAUTHENTICATED` for `api` and `mcp`. Add any other setting to `x-xberg-env`.
+
+To fill gaps in Dopbase from a `.env`, use the prefix and keep `--env-file .env`; without that flag, listed variables ignore the file. Stored values win for listed variables only: an unlisted one always comes from `.env`.
+
 ## Usage Modes
 
-All images execute exclusively through **Temporal + S3/MinIO** (configure `TEMPORAL_ADDRESS`, `S3_BUCKET`, and S3/MinIO credentials via `--env-file .env` or `-e` flags; see `.env.example`) and support four execution modes via `ENTRYPOINT`:
+All images execute exclusively through **Temporal + S3/MinIO** (configure `TEMPORAL_ADDRESS`, `S3_BUCKET`, and S3/MinIO credentials via Dopbase, `--env-file .env` or `-e` flags; see [Settings from Dopbase](#settings-from-dopbase) and `.env.example`) and support four execution modes via `ENTRYPOINT`:
 
 ### 1. API Server (default)
 
