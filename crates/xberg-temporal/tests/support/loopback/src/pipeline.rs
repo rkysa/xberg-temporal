@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::future::join_all;
+use futures::stream::{self, StreamExt};
 use prost::Message;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -191,7 +191,10 @@ async fn extract_batch(
     input: BatchExtractionWorkflowInput,
 ) -> BatchExtractionWorkflowOutput {
     let BatchExtractionWorkflowInput {
-        items, config, queues, ..
+        items,
+        config,
+        max_concurrency,
+        queues,
     } = input;
     let children = items.into_iter().enumerate().map(|(index, item)| {
         let child_id = format!("{workflow_id}-item-{index}");
@@ -226,7 +229,7 @@ async fn extract_batch(
             }
         }
     });
-    let items = join_all(children).await;
+    let items: Vec<_> = stream::iter(children).buffered(max_concurrency.max(1)).collect().await;
     let succeeded = items.iter().filter(|item| item.output.is_some()).count();
     BatchExtractionWorkflowOutput {
         failed: items.len() - succeeded,
