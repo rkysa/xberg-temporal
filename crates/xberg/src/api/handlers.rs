@@ -783,7 +783,8 @@ fn toon_response(results: &impl serde::Serialize) -> Result<axum::response::Resp
 /// - `format` (optional): Wire format for the response (`json` or `toon`, default: `json`).
 ///   Alternatively, set the `Accept: application/toon` header.
 ///
-/// Returns an `ExtractionResult` envelope with extraction results and summary counts.
+/// Returns an `ExtractionResult` envelope with extraction results and summary counts. An input that
+/// cannot be extracted is reported in `errors`, for one input as for many.
 ///
 /// # Size Limits
 ///
@@ -803,7 +804,7 @@ fn toon_response(results: &impl serde::Serialize) -> Result<axum::response::Resp
     tag = "extraction",
     request_body(content_type = "multipart/form-data"),
     responses(
-        (status = 200, description = "Extraction successful", body = crate::core::config::ExtractionResult),
+        (status = 200, description = "Extraction finished; inputs that failed are listed in `errors`", body = crate::core::config::ExtractionResult),
         (status = 400, description = "Bad request", body = crate::api::types::ErrorResponse),
         (status = 413, description = "Payload too large", body = crate::api::types::ErrorResponse),
         (status = 415, description = "Unsupported Content-Type", body = crate::api::types::ErrorResponse),

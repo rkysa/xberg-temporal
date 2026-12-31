@@ -30,6 +30,7 @@ type ClosingEvent = watch::Receiver<Option<HistoryEvent>>;
 struct Services {
     store: Arc<dyn BlobStore>,
     executions: Mutex<HashMap<String, ClosingEvent>>,
+    has_worker: bool,
 }
 
 /// Temporal and S3 stand-ins on one loopback port, stopped on drop.
@@ -40,6 +41,15 @@ pub struct LoopbackServices {
 
 impl LoopbackServices {
     pub fn start() -> Self {
+        Self::launch(true)
+    }
+
+    /// Accepts workflows that no worker ever picks up, so they stay open until they time out.
+    pub fn start_without_worker() -> Self {
+        Self::launch(false)
+    }
+
+    fn launch(has_worker: bool) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind a loopback port");
         listener.set_nonblocking(true).expect("make the listener non-blocking");
         let address = listener.local_addr().expect("read the loopback address");
@@ -52,6 +62,7 @@ impl LoopbackServices {
         let services = Arc::new(Services {
             store: Arc::new(ObjectStoreBlobStore::in_memory(BUCKET)),
             executions: Mutex::default(),
+            has_worker,
         });
         let router = Router::new()
             .route(

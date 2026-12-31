@@ -26,11 +26,14 @@ mod serve {
 
     impl Server {
         fn start(extra_args: &[&str]) -> Self {
+            Self::start_with(xberg(), extra_args)
+        }
+
+        fn start_with(mut cli: IsolatedCli, extra_args: &[&str]) -> Self {
             let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                 .and_then(|listener| listener.local_addr())
                 .expect("find a free port")
                 .port();
-            let mut cli = xberg();
             let child = cli
                 .args(["serve", "-H", "127.0.0.1", "-p", &port.to_string()])
                 .args(extra_args)
@@ -65,6 +68,22 @@ mod serve {
                 .read_json()
                 .expect("parse the response")
         }
+
+        fn upload(&self, file_name: &str, mime_type: &str, content: &str) -> (u16, serde_json::Value) {
+            let body = format!(
+                "--boundary\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{file_name}\"\r\n\
+                 Content-Type: {mime_type}\r\n\r\n{content}\r\n--boundary--\r\n"
+            );
+            let mut response = ureq::post(format!("{}/extract", self.base_url))
+                .config()
+                .http_status_as_error(false)
+                .build()
+                .content_type("multipart/form-data; boundary=boundary")
+                .send(body)
+                .expect("call the server");
+            let status = response.status().as_u16();
+            (status, response.body_mut().read_json().expect("parse the response"))
+        }
     }
 
     impl Drop for Server {
@@ -82,6 +101,37 @@ mod serve {
         assert_eq!(health["status"], "healthy");
         assert!(health["version"].is_string());
         assert_eq!(server.get_json("/info")["rust_backend"], true);
+    }
+
+    #[test]
+    fn extracting_one_corrupt_file_succeeds_with_a_per_file_error() {
+        let server = Server::start(&[]);
+
+        let (status, body) = server.upload("corrupt.pdf", "application/pdf", "%PDF-1.7\nnot a document");
+
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["results"], serde_json::json!([]));
+        assert_eq!(body["summary"]["inputs"], 1);
+        assert_eq!(body["summary"]["results"], 0);
+        assert_eq!(body["summary"]["errors"], 1);
+        assert_eq!(body["errors"].as_array().map(Vec::len), Some(1));
+        let error = &body["errors"][0];
+        assert_eq!(error["index"], 0);
+        assert_eq!(error["code"], 1017);
+        assert_eq!(error["error_type"], "workflow_error");
+        assert_eq!(error["source"], "corrupt.pdf");
+    }
+
+    #[test]
+    fn extracting_one_file_without_storage_fails_the_request() {
+        let mut cli = xberg();
+        cli.env("S3_BUCKET", "missing");
+        let server = Server::start_with(cli, &[]);
+
+        let (status, body) = server.upload("readable.txt", "text/plain", "readable");
+
+        assert_eq!(status, 500, "{body}");
+        assert!(body.get("errors").is_none(), "{body}");
     }
 
     #[test]

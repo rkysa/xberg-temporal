@@ -42,6 +42,7 @@ Defined in [src/error.rs](src/error.rs):
 - **Non-retryable (fail fast):** `Validation`, `UnsupportedFormat`, `Parsing`, `SecurityLimitExceeded`, `MissingDependency`, plugin configuration errors.
 - **Retryable (backoff + retry from last S3 snapshot):** `Io`, S3/MinIO transient errors, HTTP/URL 5xx/timeouts, `liter-llm` 429/5xx/network errors, transient OCR/runtime failures, and worker crashes/OOMs (detected via periodic activity heartbeats).
 - **Cancellation:** Temporal workflow/activity cancellation is propagated into `ExtractionConfig::cancel_token`.
+- **Batches:** an input that cannot be read, fetched or extracted, or that exceeds its extraction timeout, becomes an entry in `ExtractionResult::errors`, also when it is the only input. Cancellation and Temporal or S3 failures fail the whole call.
 
 ---
 

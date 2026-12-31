@@ -25,7 +25,7 @@ use xberg::core::pipeline::stages::{
 };
 use xberg::types::{ArchiveEntry, ProcessingWarning};
 
-use crate::error::{TemporalPipelineError, TemporalResult};
+use crate::error::{TemporalPipelineError, TemporalResult, workflow_error_item};
 use crate::snapshot::PipelineSnapshot;
 use crate::storage::{BlobStore, keys};
 #[cfg(feature = "archives")]
@@ -424,15 +424,12 @@ pub(crate) async fn assemble_batch_results(
                 .crawl_unique_normalized_urls
                 .extend(child.crawl_unique_normalized_urls);
         } else {
-            combined.errors.push(ExtractionErrorItem {
-                index: item.index,
-                code: 1017,
-                error_type: "workflow_error".to_string(),
-                source: item.source.unwrap_or(item.workflow_id),
-                message: item
-                    .error
+            combined.errors.push(workflow_error_item(
+                item.index,
+                item.source.unwrap_or(item.workflow_id),
+                item.error
                     .unwrap_or_else(|| "child extraction workflow failed".to_string()),
-            });
+            ));
         }
     }
     combined.summary.results = combined.results.len();
@@ -861,15 +858,13 @@ impl XbergActivities {
                 results.append(&mut child_res.results);
                 errors.append(&mut child_res.errors);
             } else {
-                errors.push(ExtractionErrorItem {
-                    index: child.index,
-                    code: 1017,
-                    error_type: "workflow_error".to_string(),
-                    source: child.source_url,
-                    message: child
+                errors.push(workflow_error_item(
+                    child.index,
+                    child.source_url,
+                    child
                         .error
                         .unwrap_or_else(|| "URL child extraction workflow failed".to_string()),
-                });
+                ));
             }
         }
 

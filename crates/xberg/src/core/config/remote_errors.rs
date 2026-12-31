@@ -13,6 +13,12 @@ const IO_NOT_FOUND_MESSAGE: &str = "IO error: file not found";
 const IO_PERMISSION_DENIED_MESSAGE: &str = "IO error: permission denied";
 const IO_ERROR_MESSAGE: &str = "IO error: a file could not be read or written";
 const CACHE_ERROR_MESSAGE: &str = "Cache error: the cache could not be read or written";
+const PUBLIC_MESSAGES: [&str; 4] = [
+    IO_NOT_FOUND_MESSAGE,
+    IO_PERMISSION_DENIED_MESSAGE,
+    IO_ERROR_MESSAGE,
+    CACHE_ERROR_MESSAGE,
+];
 
 /// Characters that may wrap a path inside a message token, such as quotes or a trailing colon.
 const QUOTES: [char; 3] = ['\'', '"', '`'];
@@ -21,7 +27,21 @@ const TRAILING_PATH_DELIMITERS: &[char] = &['\'', '"', '`', ')', ']', '}', '>', 
 
 /// The message a remote caller sees for `error`, whose full text is `full_message`.
 pub(crate) fn public_error_message(error: &XbergError, full_message: &str) -> String {
-    filesystem_error_message(error).map_or_else(|| redact_paths(full_message), str::to_string)
+    filesystem_error_message(error).map_or_else(|| redact_message(full_message), str::to_string)
+}
+
+/// Scrub `message`, replacing the text of an I/O or cache error it reports, such as the cause of
+/// a failed workflow, with the fixed public message.
+fn redact_message(message: &str) -> String {
+    if PUBLIC_MESSAGES.iter().any(|public| message.ends_with(public)) {
+        return redact_paths(message);
+    }
+    for (label, public) in [("IO error: ", IO_ERROR_MESSAGE), ("Cache error: ", CACHE_ERROR_MESSAGE)] {
+        if let Some((context, _)) = message.split_once(label) {
+            return format!("{}{public}", redact_paths(context));
+        }
+    }
+    redact_paths(message)
 }
 
 /// The fixed public message of an error backed by the server filesystem: an I/O error (missing
@@ -51,8 +71,8 @@ fn filesystem_error_type_message(error_type: &str) -> Option<&'static str> {
 /// Give per-input batch errors their public message, logging each original that changes.
 pub(crate) fn redact_error_items(errors: &mut [super::ExtractionErrorItem]) {
     for item in errors {
-        let message =
-            filesystem_error_type_message(&item.error_type).map_or_else(|| redact_paths(&item.message), str::to_string);
+        let message = filesystem_error_type_message(&item.error_type)
+            .map_or_else(|| redact_message(&item.message), str::to_string);
         if message != item.message {
             tracing::warn!(
                 index = item.index,
@@ -243,5 +263,28 @@ mod tests {
         for item in &errors {
             assert_no_path_fragment(&item.message);
         }
+    }
+
+    #[test]
+    fn should_hide_filesystem_details_in_errors_reported_by_a_workflow() {
+        let io = format!("IO error: cannot read {POSIX_PATH}");
+        let cache = format!("Cache error: {WINDOWS_PATH} is full");
+        let mut errors = [&io, &cache].map(|message| super::super::ExtractionErrorItem {
+            index: 0,
+            code: 1017,
+            error_type: "workflow_error".to_string(),
+            source: "report.pdf".to_string(),
+            message: message.clone(),
+        });
+
+        redact_error_items(&mut errors);
+
+        assert_eq!(errors[0].message, IO_ERROR_MESSAGE);
+        assert_eq!(errors[1].message, CACHE_ERROR_MESSAGE);
+        let error = XbergError::Other(format!("workflow 'xberg-extract-1' failed: {io}"));
+        assert_eq!(
+            public_error_message(&error, &error.to_string()),
+            format!("workflow 'xberg-extract-1' failed: {IO_ERROR_MESSAGE}")
+        );
     }
 }
